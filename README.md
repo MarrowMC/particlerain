@@ -8,9 +8,9 @@ Not made by, endorsed by, or affiliated with PigCart or the upstream contributor
 
 ## Status
 
-**`v0.0.1` (pre-release, 100% functional parity).** All **58 / 58** rows in [`PARITY.md`](PARITY.md) are `done` (`0` blocked, `0` todo, `0` stubs). Client-only (`side: .Client`, no `WorldWrite`).
+**`v0.0.2` (pre-release, 100% functional parity).** All **58 / 58** rows in [`PARITY.md`](PARITY.md) are `done` (`0` blocked, `0` todo, `0` stubs). Client-only (`side: .Client`, no `WorldWrite`).
 
-Requires Marrow `v0.3.9+` (built and verified on post-`v0.3.8` `main` `0da5f683`, `SDK_SCHEMA_HASH = 0x2CEA475E2679A569`) on standalone Minecraft `26.4.1`.
+Requires Marrow `v0.3.9+` (built and verified on `40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`) on standalone Minecraft `26.4.1`.
 
 ## Features
 

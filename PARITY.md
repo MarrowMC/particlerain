@@ -5,7 +5,7 @@
 - **Pinned Commit SHA:** `d0fc2ff207593b6675ce757510f8e2dec5aed4ed` (2026-12-14)
 - **License:** MIT (blob `e2d72feb6f49412b64d11653a9610990c39c6d5a`; `snow-01..06.ogg` Vorbis metadata matches `blackatomproductions` Freesound #565015, verified `CC0-1.0`)
 - **Target:** Standalone vanilla Minecraft `26.4.1` on Marrow (`side: .Client`, zero `CAP_WORLD_WRITE`)
-- **Audited Snapshot:** `snap-0da5f683` (`marrow 0.3.8`, post-`v0.3.8` `main` `0da5f683`, `SDK_SCHEMA_HASH = 0x2CEA475E2679A569`)
+- **Audited Snapshot:** `snap-40b25370` (Marrow `v0.3.9`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`)
 - **Overall Status:** `SHIPPED` (**58 / 58** rows `done`, **0** `blocked`, **0** `todo`, **0** stubs)
 
 ## Non-Applicable Surfaces
@@ -65,7 +65,7 @@
 | 33 | Blended `BiomeColors.getAverageWaterColor` | Biome-blended water RGB from `WorldRead.biome_climate_at` + `0xB9D3FB` `tintMix` + `dontTintWithShaders` | `done` |
 | 34 | `EnvironmentAttributes.CLOUD_HEIGHT` | Read live from `Gpu.atmosphere_info().cloud_height` (verified `192` in Overworld) | `done` |
 | 35 | `Minecraft.isPaused()` & `Options.particles()` | Exact `CAMERA_FLAG_PAUSED` / `HUD_BAR_FLAG_PAUSED` and `CLIENT_OPT_PARTICLES` (`ALL`, `DECREASED`, `MINIMAL`) | `done` |
-| 36 | Conventional `#c:*` biome/block tags | Core `c_tags` (`320` tags seeded into `MTAG` and VFS) plus 6 additive (`"replace": false`) `data/c/tags/` files so `marrow fuse` auto-seeds even without `--include-c-tags` | `done` |
+| 36 | Conventional `#c:*` biome/block tags | Core `c_tags` (`320` tags auto-seeded into `MTAG` and VFS via `include_c_tags: true` in `marrow.blood`, no `--include-c-tags` flag or local `data/c/tags/` stubs needed) | `done` |
 
 ## 4. Vanilla Weather Suppression, Tinting & Sounds (8 rows: 8 `done`)
 

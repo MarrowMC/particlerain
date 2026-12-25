@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-26 v0.0.2
+
+### Highlights
+
+- Switched to Marrow's built-in `include_c_tags: true` manifest opt-in (`MarrowMC/marrow#748`) and removed the 6 redundant `data/c/tags/` stub files, keeping all 320 conventional `c:*` tags bundled automatically during `marrow fuse`.
+- Verified compatibility with Marrow `v0.3.9` (`40b25370`, `SDK_SCHEMA_HASH = 0x4300B5E946B6B30F`) on standalone Minecraft `26.4.1`.
+
+### Packaging & Compatibility
+
+#### Improvements
+
+- Added `include_c_tags: true` to `marrow.blood` so `marrow fuse` automatically seeds conventional `c:*` biome and block tags (`c:in_overworld`, `c:is_wet`, `c:is_spooky`, `c:climate_wet`, `c:is_windswept`, `c:sandstone_blocks`, and `c:glass_panes`) without passing `--include-c-tags`.
+- Removed the 6 duplicate additive `data/c/tags/` JSON files now owned directly by Marrow's built-in `c_tags` table, eliminating duplicate tag definitions and shrinking the assets layer to the 35 upstream asset files.
+- Bumped `marrow.blood` `version` and `MOD_VERSION` to `0.0.2` (keeping `sdk: "^0.3.8"` and `side: .Client`).
+
 ## 2026-12-25 v0.0.1
 
 ### Highlights
