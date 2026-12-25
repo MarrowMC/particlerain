@@ -4,6 +4,11 @@ namespace particlerain
 // `std.Box<LiveState>` wrapper so hook stack frames stay well under the
 // 128 KiB Windows JVM render-thread budget.
 
+/// Sentinel indicating `last_suppress_mask` has not been pushed to the host yet.
+pub const SUPPRESS_MASK_UNSET: u32 = 0xFFFF_FFFFu32
+/// Sentinel indicating `last_tint_sig` has not been pushed to the host yet.
+pub const TINT_SIG_UNSET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
 /// Complete mutable runtime state for Particle Rain.
 pub struct LiveState {
     /// Active client configuration (`config/particlerain.bcfg`).
@@ -22,12 +27,16 @@ pub struct LiveState {
     pub known: KnownHashes
     /// Cached block-state classification and collision shapes.
     pub block_cache: BlockStateCache
-    /// Cached `BlockAppearance` top-face colors (for `TintType.MAP` working slice).
-    pub app_cache: AppearanceCache
-    /// Cached biome registry names/hashes/tints/climate.
+    /// Cached `Block.defaultMapColor().calculateARGBColor(NORMAL)` colors.
+    pub map_color_cache: MapColorCache
+    /// Cached biome registry names/hashes and `WorldRead.biome_climate_at` samples.
     pub biome_cache: BiomeCache
-    /// 80-tick `(x, z)` surface-height cache.
+    /// 80-tick `(x, z)` surface-height cache over `WorldRead.heightmap_y`.
     pub height_cache: HeightCache
+    /// `xxh64` hashes of `BuiltInRegistries.PARTICLE_TYPE` (for `registeredParticleId` validation).
+    pub particle_type_hashes: Vec<u64>
+    /// `true` once `minecraft:particle_type` registry IDs were loaded.
+    pub particle_types_loaded: bool
     /// `true` once vanilla `MTAG` tags have been observed.
     pub tags_ready: bool
     /// Last observed `Data.data_revision()`.
@@ -44,6 +53,18 @@ pub struct LiveState {
     pub atlas_dirty: bool
     /// `true` if the last `texture_upload_rgba8` failed for the current epoch.
     pub atlas_upload_failed: bool
+    /// Total number of atlas uploads performed (increments on `F3+T` and texture-option changes).
+    pub atlas_reloads: u32
+    /// Last `WEATHER_SUPPRESS_*` bitmask sent to `Gpu.set_weather_suppress`.
+    pub last_suppress_mask: u32
+    /// Last packed tint-rule signature sent to `Gpu.set_particle_tint_rule`.
+    pub last_tint_sig: u64
+    /// `true` once `Gpu.set_particle_filter` has been synced for the current world.
+    pub filter_synced: bool
+    /// Last `PARTICLE_FILTER_INTERCEPT` active state for `minecraft:rain`/`splash`.
+    pub last_filter_on: bool
+    /// `true` when `perf.particle_amount` changed and `PARTICLE_WIND_FLAG_CLEAR_ALL` should fire.
+    pub pending_clear_all_particles: bool
     /// Deterministic PRNG.
     pub rng: JavaRandom
     /// `true` while connected to a client world with a local player.
@@ -56,8 +77,14 @@ pub struct LiveState {
     pub last_world_epoch: u64
     /// Monotonic client tick counter in the active world.
     pub world_ticks: u64
-    /// Cached `ui.mc_pause_screen` host flag (exact `Minecraft.isPaused()` awaits `GAP-VIS-01`).
+    /// Cached `ui.mc_pause_screen` host flag (for config-screen reconciliation only).
     pub pause_screen_open: bool
+    /// Cached exact `Minecraft.isPaused()` from `CAMERA_FLAG_PAUSED` / `HUD_BAR_FLAG_PAUSED`.
+    pub last_paused: bool
+    /// Cached `CLIENT_OPT_PARTICLES` (`ALL`/`DECREASED`/`MINIMAL`).
+    pub last_particle_status: ParticleStatus
+    /// Cached `CLIENT_OPT_WEATHER_RADIUS` (`3..=10`).
+    pub last_weather_radius: i32
     /// Cached `ui.high_contrast` host flag.
     pub high_contrast: bool
     /// Cached `LightEnv` for `on_world_render_instanced`.
@@ -97,9 +124,11 @@ pub fn LiveState.new() -> LiveState {
         particles_dirty: true
         known: KnownHashes.new()
         block_cache: BlockStateCache.new()
-        app_cache: AppearanceCache.new()
+        map_color_cache: MapColorCache.new()
         biome_cache: BiomeCache.new()
         height_cache: HeightCache.new()
+        particle_type_hashes: Vec.new<u64>()
+        particle_types_loaded: false
         tags_ready: false
         last_data_rev: 0u64
         spawner: SpawnerState.new()
@@ -108,6 +137,12 @@ pub fn LiveState.new() -> LiveState {
         atlas_tex_id: 0u32
         atlas_dirty: true
         atlas_upload_failed: false
+        atlas_reloads: 0u32
+        last_suppress_mask: SUPPRESS_MASK_UNSET
+        last_tint_sig: TINT_SIG_UNSET
+        filter_synced: false
+        last_filter_on: false
+        pending_clear_all_particles: false
         rng: JavaRandom.from_seed(0x5041_5254_5241_494Eu64)
         in_world: false
         last_dim: 0i32
@@ -115,6 +150,9 @@ pub fn LiveState.new() -> LiveState {
         last_world_epoch: 0u64
         world_ticks: 0u64
         pause_screen_open: false
+        last_paused: false
+        last_particle_status: .All
+        last_weather_radius: DEFAULT_WEATHER_RADIUS
         high_contrast: false
         light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
         cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64
@@ -137,6 +175,7 @@ pub fn LiveState.apply_config(mut st: LiveState, move cfg: ConfigData) {
     st.config_loaded = true
     if clear_pool {
         st.pool.clear()
+        st.pending_clear_all_particles = true
     }
     if rebuild_atlas {
         st.atlas_dirty = true
@@ -152,16 +191,23 @@ pub fn LiveState.apply_config(mut st: LiveState, move cfg: ConfigData) {
 pub fn LiveState.reset_world(mut st: LiveState, close_ui: bool) {
     st.pool.clear()
     st.block_cache.invalidate()
+    st.map_color_cache.invalidate()
     st.biome_cache.reset()
     st.height_cache.clear()
     st.spawner = SpawnerState.new()
     st.tags_ready = false
     st.last_data_rev = 0u64
+    st.last_suppress_mask = SUPPRESS_MASK_UNSET
+    st.last_tint_sig = TINT_SIG_UNSET
+    st.filter_synced = false
+    st.last_filter_on = false
+    st.pending_clear_all_particles = false
     st.in_world = false
     st.last_dim = 0i32
     st.last_dim_epoch = 0u64
     st.last_world_epoch = 0u64
     st.world_ticks = 0u64
+    st.last_paused = false
     st.cam_vx = 0.0f64
     st.cam_vy = 0.0f64
     st.cam_vz = 0.0f64

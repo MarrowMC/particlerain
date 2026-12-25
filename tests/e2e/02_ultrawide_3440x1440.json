@@ -1,8 +1,8 @@
 {
   "version": 1,
   "id": "02_ultrawide_3440x1440",
-  "title": "Particle Rain Ultrawide: Sandstorm & Config Screen (3440x1440, guiScale 3)",
-  "description": "Verifies Particle Rain 3D VFX rendering and kit_vanilla config screen centering/clipping at 3440x1440 (guiScale 3).",
+  "title": "Particle Rain Ultrawide: Pure Angled Rain, Sandstorm & Config Screen (3440x1440, guiScale 3)",
+  "description": "Verifies vanilla weather suppression, 3D VFX rendering, and kit_vanilla config screen centering at 3440x1440 (guiScale 3).",
   "mods": [
     "particlerain"
   ],
@@ -106,6 +106,14 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/gamerule random_tick_speed 0"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/gamerule spawn_mobs false"
       }
     },
@@ -138,7 +146,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -24 79 -24 24 79 24 minecraft:sandstone"
+        "text": "/kill @e[type=!minecraft:player]"
       }
     },
     {
@@ -146,7 +154,202 @@
       "path": "/act",
       "body": {
         "type": "cmd",
+        "text": "/fill -24 79 -24 24 79 24 minecraft:stone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -24 80 -24 24 80 24 minecraft:grass_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -5 80 3 2 80 10 minecraft:water"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -8 80 6 -6 80 10 minecraft:magma_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -8 80 8 -7 80 9 minecraft:lava"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 4 82 7 6 87 7 minecraft:polished_blackstone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 7 82 7 9 87 7 minecraft:glass"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -10 81 14 10 86 14 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -11 84 2 -9 84 4 minecraft:barrier"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -11 81 2 -9 81 2 minecraft:oak_fence"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p 0.5 81.0 -2.5 0 6"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    }
+  ],
+  "steps": [
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather thunder 1000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "18_rain_ultrawide_1440p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
         "text": "/fill -24 80 -24 24 80 24 minecraft:sand"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -24 80 8 24 80 24 minecraft:red_sand"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 4 82 7 9 87 7 minecraft:air"
       }
     },
     {
@@ -194,30 +397,6 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/tp @p 0.5 81.0 -2.5 0 4"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 20
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 8
-      }
-    }
-  ],
-  "steps": [
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
         "text": "/weather rain 1000"
       }
     },
@@ -239,7 +418,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 40
+        "ticks": 20
       }
     },
     {
@@ -254,7 +433,7 @@
       "path": "/screenshot?stage=final",
       "expect_status": 200,
       "expect_content_type": "image/png",
-      "save": "18_desert_ultrawide_1440p.png"
+      "save": "18b_desert_ultrawide_1440p.png"
     },
     {
       "method": "POST",

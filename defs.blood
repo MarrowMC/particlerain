@@ -65,6 +65,8 @@ pub const DEBUG_ENTRY_BIOME_TAGS_ID: str = "particlerain:biome_tags"
 pub const REG_BLOCK: str = "minecraft:block"
 /// Registry identifier for biomes.
 pub const REG_BIOME: str = "minecraft:worldgen/biome"
+/// Registry identifier for particle types.
+pub const REG_PARTICLE_TYPE: str = "minecraft:particle_type"
 /// Common-tags documentation URLs (matches upstream `Whitelist.BlockList` / `BiomeList`).
 pub const BLOCK_TAGS_WIKI_URL: str = "https://wiki.fabricmc.net/community:common_tags#block_tags"
 /// Common biome-tags documentation URL.
@@ -209,6 +211,42 @@ pub enum FaceDir {
     West
     /// `+X` (`5`).
     East
+}
+
+/// Converts a `CLIENT_OPT_PARTICLES` ordinal (`0..=2`) to `ParticleStatus`.
+@budget(max_heap_allocs: 0)
+pub fn particle_status_from_i32(v: i32) -> ParticleStatus {
+    if v == marrow.PARTICLE_STATUS_DECREASED { .Decreased }
+    else if v == marrow.PARTICLE_STATUS_MINIMAL { .Minimal }
+    else { .All }
+}
+
+/// Returns the short display name for `s`.
+@budget(max_heap_allocs: 0)
+pub fn particle_status_name(s: ParticleStatus) -> str {
+    match s {
+        .All => "ALL",
+        .Decreased => "DECREASED",
+        .Minimal => "MINIMAL",
+    }
+}
+
+/// Matches vanilla `ClientLevel.calculateParticleLevel(false)` for non-forced emissions.
+@budget(max_heap_allocs: 0)
+pub fn should_emit_for_status(s: ParticleStatus, mut rng: JavaRandom) -> bool {
+    match s {
+        .All => true,
+        .Decreased => rng.next_int(3i32) != 0i32,
+        .Minimal => false,
+    }
+}
+
+/// Converts a `marrow.PRECIP_*` byte from `BiomeClimate` to `Precipitation`.
+@budget(max_heap_allocs: 0)
+pub fn precip_from_sdk(v: u8) -> Precipitation {
+    if v == marrow.PRECIP_RAIN { .Rain }
+    else if v == marrow.PRECIP_SNOW { .Snow }
+    else { .None }
 }
 
 /// Returns the bitmask bit for `p`.
@@ -676,6 +714,8 @@ pub struct KnownHashes {
     pub reg_block: u64
     /// `minecraft:worldgen/biome` registry hash.
     pub reg_biome: u64
+    /// `minecraft:particle_type` registry hash.
+    pub reg_particle_type: u64
     /// `particlerain:weather.snow` sound hash.
     pub snd_snow: u64
     /// `particlerain:weather.snow.above` sound hash.
@@ -704,8 +744,16 @@ pub struct KnownHashes {
     pub blk_dead_bush: u64
     /// `minecraft:dripping_water` particle hash (spawned when `StreakParticle` leaves a wall).
     pub part_dripping_water: u64
+    /// `minecraft:falling_water` particle hash.
+    pub part_falling_water: u64
+    /// `minecraft:dripping_dripstone_water` particle hash.
+    pub part_dripping_dripstone_water: u64
+    /// `minecraft:falling_dripstone_water` particle hash.
+    pub part_falling_dripstone_water: u64
     /// `minecraft:rain` particle hash.
     pub part_rain: u64
+    /// `minecraft:splash` particle hash.
+    pub part_splash: u64
     /// `minecraft:smoke` particle hash.
     pub part_smoke: u64
     /// `minecraft:cloud` particle hash.
@@ -724,6 +772,7 @@ pub fn KnownHashes.new() -> KnownHashes {
         mod_id: prim.id_hash_full(MOD_ID)
         reg_block: prim.id_hash_full(REG_BLOCK)
         reg_biome: prim.id_hash_full(REG_BIOME)
+        reg_particle_type: prim.id_hash_full(REG_PARTICLE_TYPE)
         snd_snow: prim.id_hash_full(SOUND_SNOW_ID)
         snd_snow_above: prim.id_hash_full(SOUND_SNOW_ABOVE_ID)
         snd_sandstorm: prim.id_hash_full(SOUND_SANDSTORM_ID)
@@ -738,7 +787,11 @@ pub fn KnownHashes.new() -> KnownHashes {
         blk_oak_fence: prim.id_hash_full("minecraft:oak_fence")
         blk_dead_bush: prim.id_hash_full("minecraft:dead_bush")
         part_dripping_water: prim.id_hash_full("minecraft:dripping_water")
+        part_falling_water: prim.id_hash_full("minecraft:falling_water")
+        part_dripping_dripstone_water: prim.id_hash_full("minecraft:dripping_dripstone_water")
+        part_falling_dripstone_water: prim.id_hash_full("minecraft:falling_dripstone_water")
         part_rain: prim.id_hash_full("minecraft:rain")
+        part_splash: prim.id_hash_full("minecraft:splash")
         part_smoke: prim.id_hash_full("minecraft:smoke")
         part_cloud: prim.id_hash_full("minecraft:cloud")
         spr_new_custom: prim.id_hash_full("particlerain:new_custom_particle")

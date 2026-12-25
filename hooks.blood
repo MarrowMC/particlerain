@@ -1,8 +1,9 @@
 namespace particlerain
 
-// Marrow client lifecycle, 20 Hz tick, 3D VFX render, 2D config-screen,
+// Marrow client lifecycle, 20 Hz tick, 3D VFX + BlockState render, 2D config-screen,
 // screen-lifecycle (`SCREEN_EVENT_OPEN_CONFIG` for Mod Menu), F3 debug entries,
-// and Brigadier `/particlerain [debug|biometags]` command hooks.
+// vanilla weather suppression, water-particle tinting/interception, wind-coupled
+// client particle dispatch, and Brigadier `/particlerain [debug|biometags]` hooks.
 
 /// Parsed client-side `/particlerain` command.
 @derive(Copy, Eq)
@@ -39,6 +40,20 @@ pub fn parse_client_command(raw: str) -> ClientCommand {
     else { .Help }
 }
 
+priv fn ensure_particle_types_loaded(mut st: LiveState) needs { marrow.Data, marrow.Core } {
+    if st.particle_types_loaded { return }
+    let ids: Vec<str> = read_registry_id_list(st.known.reg_particle_type)
+    if ids.len() == 0u64 { return }
+    st.particle_type_hashes.clear()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        st.particle_type_hashes.push(prim.id_hash_full(ids[i]))
+        i += 1u64
+    }
+    st.particle_types_loaded = true
+    validate_registered_particles(mut st.particles, st.particle_type_hashes.view_of())
+}
+
 priv fn reload_particles_from_resources(mut st: LiveState) needs { marrow.Data, marrow.Save, marrow.Core } {
     let (pack, layers): (Vec<ParticleData>, u32) = load_pack_particles_from_resources()
     let merged: Vec<ParticleData> = clone_particle_list(pack.view_of())
@@ -48,10 +63,14 @@ priv fn reload_particles_from_resources(mut st: LiveState) needs { marrow.Data, 
         merged[i].update_transient()
         i += 1u64
     }
+    if st.particle_types_loaded {
+        validate_registered_particles(mut merged, st.particle_type_hashes.view_of())
+    }
     st.pack_particles = move pack
     st.particles = move merged
     st.pack_layers_loaded = layers
     st.particles_dirty = false
+    st.last_tint_sig = TINT_SIG_UNSET
     bind_particle_sprites(st.atlas, mut st.particles)
     let cnt: u64 = st.particles.len()
     marrow.Core.log(marrow.LogLevel.Info, "Loaded ${cnt} particles (pack layers=${layers})")
@@ -75,11 +94,109 @@ priv fn ensure_atlas_uploaded(mut st: LiveState) needs { marrow.Data, marrow.Gpu
     let nloaded: u32 = atlas.loaded_count
     let rres: u32 = atlas.ripple_res
     let ws: bool = atlas.loaded_weather_sheets
+    let hs: bool = atlas.has_splash_sprites
     st.atlas = move atlas
     st.atlas_tex_id = new_tid
     st.atlas_dirty = false
+    st.atlas_reloads += 1u32
+    st.filter_synced = false
     bind_particle_sprites(st.atlas, mut st.particles)
-    marrow.Core.log(marrow.LogLevel.Info, "Uploaded Particle Rain atlas tex=${new_tid} slots=${nslots} loaded=${nloaded} weatherSheets=${ws} rippleRes=${rres}")
+    marrow.Core.log(marrow.LogLevel.Info, "Uploaded Particle Rain atlas tex=${new_tid} reloads=${st.atlas_reloads} slots=${nslots} loaded=${nloaded} weatherSheets=${ws} splash=${hs} rippleRes=${rres}")
+}
+
+priv fn sync_host_weather_and_tints(mut st: LiveState, rain_level: f32, shaders_active: bool) needs { marrow.Gpu } {
+    let mask: u32 = compute_weather_suppress_mask(st.config.compat)
+    if mask != st.last_suppress_mask {
+        if marrow.Gpu.set_weather_suppress(mask) {
+            st.last_suppress_mask = mask
+        }
+    }
+
+    let (mode, rgb, mix) = compute_rain_tint_rule(st.config, st.particles.view_of(), rain_level, shaders_active)
+    let sig: u64 = pack_tint_rule_sig(mode, rgb, mix)
+    if sig != st.last_tint_sig {
+        if mode == marrow.PARTICLE_TINT_CLEAR {
+            if marrow.Gpu.set_particle_tint_rule(0u64, marrow.PARTICLE_TINT_CLEAR, 0u32, 0.0f32) {
+                st.last_tint_sig = sig
+            }
+        } else {
+            let kh: KnownHashes = st.known
+            let targets: [u64; 6] = [
+                kh.part_dripping_water,
+                kh.part_falling_water,
+                kh.part_dripping_dripstone_water,
+                kh.part_falling_dripstone_water,
+                kh.part_rain,
+                kh.part_splash,
+            ]
+            let all_ok: bool = true
+            let i: u64 = 0u64
+            while i < 6u64 {
+                if !marrow.Gpu.set_particle_tint_rule(targets[i], mode, rgb, mix) {
+                    all_ok = false
+                }
+                i += 1u64
+            }
+            if all_ok {
+                st.last_tint_sig = sig
+            }
+        }
+    }
+
+    // Intercept vanilla `minecraft:rain` and `minecraft:splash` when `waterTint` is enabled
+    // so they render with runtime-desaturated `splash_0..3` + `copyRainTint` (no blue-on-blue).
+    let want_filter: bool = st.config.compat.water_tint && st.atlas.has_splash_sprites
+    if !st.filter_synced || want_filter != st.last_filter_on {
+        let ok: bool = if want_filter {
+            let hs: [u64; 2] = [st.known.part_rain, st.known.part_splash]
+            marrow.Gpu.set_particle_filter(hs, marrow.PARTICLE_FILTER_INTERCEPT, marrow.PARTICLE_FILTER_SCOPE_ALL, 0u64)
+        } else {
+            let empty: [u64; 0] = []
+            marrow.Gpu.set_particle_filter(empty, marrow.PARTICLE_FILTER_OFF, marrow.PARTICLE_FILTER_SCOPE_ALL, 0u64)
+        }
+        if ok {
+            st.filter_synced = true
+            st.last_filter_on = want_filter
+        }
+    }
+}
+
+priv fn drain_intercepted_water_drops(mut st: LiveState, env: TickEnv) needs { marrow.Gpu, marrow.WorldRead } {
+    if !st.last_filter_on || !st.atlas.has_splash_sprites {
+        return
+    }
+    let buf: [marrow.InterceptedParticle; 64] = [marrow.intercepted_particle_empty(); 64]
+    let batches: u32 = 0u32
+    while batches < 4u32 {
+        let got: u32 = marrow.Gpu.poll_intercepted_particles(mut buf)
+        if got == 0u32 { break }
+        let i: u64 = 0u64
+        while i < got.to_u64() && i < 64u64 {
+            let ip: marrow.InterceptedParticle = buf[i]
+            st.pool.total_intercepted += 1u64
+            let is_splash: bool = ip.particle_hash == st.known.part_splash
+            let bx: i32 = floor_i32(ip.pos.x)
+            let by: i32 = floor_i32(ip.pos.y)
+            let bz: i32 = floor_i32(ip.pos.z)
+            let bs: BiomeSample = st.biome_cache.sample_at(env.dim, bx, by, bz)
+            let below_sid: u32 = marrow.WorldRead.get_block(env.dim, bx, by - 1i32, bz)
+            let (r, g, b) = compute_copy_rain_tint(
+                st.config, st.particles.view_of(), bs, below_sid, env,
+                mut st.map_color_cache, mut st.rng,
+            )
+            let slot: u16 = st.atlas.splash_slots[st.rng.next_int(4i32).to_u64()]
+            let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(env.dim, bx, by, bz)
+            let _ok: bool = st.pool.spawn_water_drop(
+                is_splash, ip.pos.x, ip.pos.y, ip.pos.z,
+                ip.vel.x, ip.vel.y, ip.vel.z,
+                r, g, b, bl, sl, slot,
+                0.0f32, 0.0f32, st.config.wind, env, mut st.rng,
+            )
+            i += 1u64
+        }
+        if got < 64u32 { break }
+        batches += 1u32
+    }
 }
 
 priv fn open_config_now(mut st: LiveState, over_menu: bool) -> bool needs { marrow.Ui } {
@@ -139,13 +256,13 @@ pub fn build_debug_facts(mut st: LiveState) -> Vec<(str, str)> needs { marrow.Wo
     let bs: BiomeSample = st.biome_cache.sample(dim, bx, by, bz, by)
     let (surf_y, def_y): (i32, i32) = st.height_cache.get_pair(
         mut st.block_cache, dim, bx, bz, min_y, max_y, st.config.compat.weather_ignore_blocks,
-    )
+    ) ?? (min_y, min_y)
     let speed: f32 = std.f64.sqrt(st.cam_vx * st.cam_vx + st.cam_vy * st.cam_vy + st.cam_vz * st.cam_vz).to_f32()
     let density: i32 = peek_sky_particle_density(st.spawner, st.config.perf, wi.thunder, speed)
-    let is_rain: bool = wi.rain > RAIN_LEVEL_THRESHOLD
+    let is_rain: bool = (!bs.valid || bs.can_have_weather) && wi.rain > RAIN_LEVEL_THRESHOLD
     let wmult: f32 = y_level_wind_multiplier(by.to_f64())
 
-    out.push(("Tracked particles", "${st.pool.count}/${st.config.perf.particle_amount}"))
+    out.push(("Tracked particles", "${st.pool.tracked_count}/${st.config.perf.particle_amount}"))
     out.push(("after Weather Ticks Left", "${st.spawner.after_weather_ticks_left}"))
     out.push(("spawn Attempts Until Block FX Idle", "${st.spawner.spawn_attempts_until_block_fx_idle}"))
     out.push(("ticks Until Sky FX Idle", "${st.spawner.ticks_until_sky_fx_idle}"))
@@ -173,8 +290,8 @@ pub fn build_biome_tag_lines(mut st: LiveState) -> Vec<str> needs { marrow.World
     let bx: i32 = floor_i32(ppos.x)
     let by: i32 = floor_i32(ppos.y)
     let bz: i32 = floor_i32(ppos.z)
-    let bs: BiomeSample = st.biome_cache.sample(st.last_dim, bx, by, bz, by)
-    let nm: str = st.biome_cache.name_of(bs.biome_id)
+    let bs: BiomeSample = st.biome_cache.sample_at(st.last_dim, bx, by, bz)
+    let nm: str = st.biome_cache.name_of_hash(bs.biome_hash)
     out.push("${nm} has the following tags:")
     let tags: Vec<str> = read_entry_tags(marrow.TAG_KIND_BIOME, bs.biome_hash)
     let i: u64 = 0u64
@@ -213,11 +330,22 @@ priv fn sync_debug_entries(mut st: LiveState) needs { marrow.Ui, marrow.WorldRea
     }
 }
 
-priv fn build_tick_env(st: LiveState, dim: i32, wi: marrow.WorldInfo, vitals: marrow.PlayerVitals, cam: marrow.CameraPose, cstate: marrow.CameraState, atmo: marrow.AtmosphereInfo) -> TickEnv {
+priv fn build_tick_env(
+    st: LiveState,
+    dim: i32,
+    wi: marrow.WorldInfo,
+    vitals: marrow.PlayerVitals,
+    cam: marrow.CameraPose,
+    cstate: marrow.CameraState,
+    atmo: marrow.AtmosphereInfo,
+    p_status: ParticleStatus,
+    w_radius: i32,
+    can_weather: bool,
+) -> TickEnv {
     let min_y: i32 = if wi.height > 0i32 { wi.min_y } else { -64i32 }
     let max_y: i32 = if wi.height > 0i32 { wi.min_y + wi.height - 1i32 } else { 319i32 }
-    let rain: f32 = sanitize_f32(wi.rain, 0.0f32, 1.0f32, 0.0f32)
-    let thunder: f32 = sanitize_f32(wi.thunder, 0.0f32, 1.0f32, 0.0f32)
+    let rain: f32 = if can_weather { sanitize_f32(wi.rain, 0.0f32, 1.0f32, 0.0f32) } else { 0.0f32 }
+    let thunder: f32 = if can_weather { sanitize_f32(wi.thunder, 0.0f32, 1.0f32, 0.0f32) } else { 0.0f32 }
     let fov: f32 = if std.f32.is_finite(cstate.fov_deg) && cstate.fov_deg > 1.0f32 {
         cstate.fov_deg
     } else if std.f32.is_finite(cstate.option_fov_deg) && cstate.option_fov_deg > 1.0f32 {
@@ -248,13 +376,19 @@ priv fn build_tick_env(st: LiveState, dim: i32, wi: marrow.WorldInfo, vitals: ma
         fov_deg: fov
         cloud_height: ch
         shaders_active: shaders
-        weather_radius: DEFAULT_WEATHER_RADIUS
+        weather_radius: clamp_i32(w_radius, 3i32, 10i32)
+        particle_status: p_status
+        can_have_weather: can_weather
     }
 }
 
-priv fn step_simulation(mut st: LiveState, env: TickEnv, pbx: i32, pby: i32, pbz: i32) needs { marrow.WorldRead, marrow.Data, marrow.Ui } {
+priv fn step_simulation(mut st: LiveState, env: TickEnv, pbx: i32, pby: i32, pbz: i32) needs { marrow.WorldRead, marrow.Data, marrow.Ui, marrow.Gpu } {
     st.height_cache.sync_tick(env.game_time)
+    st.biome_cache.sync_tick(env.game_time)
     st.spawner.sync_weather(env.rain, mut st.rng)
+
+    // Re-emit any intercepted vanilla `minecraft:rain` / `minecraft:splash` with desaturated sprites.
+    drain_intercepted_water_drops(mut st, env)
 
     // Tick existing particles first (matches vanilla ParticleEngine.tick before END_CLIENT_TICK).
     st.pool.tick_live(
@@ -264,30 +398,32 @@ priv fn step_simulation(mut st: LiveState, env: TickEnv, pbx: i32, pby: i32, pbz
 
     // Block-face FX (matches ClientLevel.doAnimateTick).
     tick_block_fx_all(
-        mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
+        mut st.spawner, mut st.pool, st.atlas, st.known, st.config, st.particles.view_of(), env,
         pbx, pby, pbz,
-        mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+        mut st.height_cache, mut st.block_cache, mut st.map_color_cache, mut st.biome_cache, mut st.rng,
     )
 
     // Sky & surface FX (matches ParticleSpawner.tick).
-    if st.pool.count < st.config.perf.particle_amount.to_u64() {
+    if st.pool.tracked_count < st.config.perf.particle_amount.to_u64() {
         tick_sky_fx(
-            mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
-            mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+            mut st.spawner, mut st.pool, st.atlas, st.known, st.config, st.particles.view_of(), env,
+            mut st.height_cache, mut st.block_cache, mut st.map_color_cache, mut st.biome_cache, mut st.rng,
         )
         tick_surface_fx(
-            mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
-            mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+            mut st.spawner, mut st.pool, st.atlas, st.known, st.config, st.particles.view_of(), env,
+            mut st.height_cache, mut st.block_cache, mut st.map_color_cache, mut st.biome_cache, mut st.rng,
         )
         if st.spawner.after_weather_ticks_left > 0i32 {
             st.spawner.after_weather_ticks_left -= 1i32
         }
     }
 
-    // Additional snow & sandstorm weather sounds (`emit_rain_sound = false` until GAP-PR-01
-    // suppresses vanilla `ClientLevel.tickWeatherEffects` rain sounds so rain does not double).
+    // Flush queued `REGISTERED` (e.g. `smoke`, custom IDs, untinted `splatter`) and `dripping_water`.
+    let _flushed: u32 = st.pool.flush_registered_spawns()
+
+    // Weather sounds: rain (vanilla suppressed via `WEATHER_SUPPRESS_RAIN_SOUND`), snow, and sandstorm.
     tick_weather_sounds(
-        mut st.spawner, st.config, st.known, env, false,
+        mut st.spawner, st.config, st.known, env, true,
         mut st.height_cache, mut st.block_cache, mut st.biome_cache,
     )
 }
@@ -307,8 +443,13 @@ pub fn on_init() needs { marrow.Core, marrow.Save } {
     marrow.Core.log(marrow.LogLevel.Info, "Particle Rain initialized (unofficial Marrow port of v4.0.5)")
 }
 
-/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops state.
+/// One-time shutdown hook (`.Shutdown`). Clears host overrides, releases atlas texture, and drops state.
 pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+    let _ws: bool = marrow.Gpu.set_weather_suppress(0u32)
+    let _tr: bool = marrow.Gpu.set_particle_tint_rule(0u64, marrow.PARTICLE_TINT_CLEAR, 0u32, 0.0f32)
+    let empty: [u64; 0] = []
+    let _pf: bool = marrow.Gpu.set_particle_filter(empty, marrow.PARTICLE_FILTER_OFF, marrow.PARTICLE_FILTER_SCOPE_ALL, 0u64)
+    let _pw: bool = marrow.Gpu.set_client_particle_wind(0.0f32, 0.0f32, 0.0f32, marrow.PARTICLE_WIND_FLAG_CLEAR_TRACKED)
     if try_claim_state() is .Some(lease) {
         let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
         if sl[0u64].atlas_tex_id != 0u32 {
@@ -330,8 +471,12 @@ pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
     sl[0u64].apply_config(move cfg)
     let merged: Vec<ParticleData> = clone_particle_list(sl[0u64].pack_particles.view_of())
     load_custom_particles_into(mut merged)
+    if sl[0u64].particle_types_loaded {
+        validate_registered_particles(mut merged, sl[0u64].particle_type_hashes.view_of())
+    }
     bind_particle_sprites(sl[0u64].atlas, mut merged)
     sl[0u64].particles = move merged
+    sl[0u64].last_tint_sig = TINT_SIG_UNSET
     sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
     sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
 }
@@ -408,12 +553,13 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
 
     reconcile_config_screen(mut sl[0u64])
 
-    // Detect client resource reload via `WorldRead.appearance_epoch()` (freshness awaits GAP-FL-03).
+    // Detect client resource reload (`F3+T` / PackSelectionScreen) via `WorldRead.appearance_epoch()`.
+    // `Mc264DataResources.invalidateClient()` runs before `appearance_epoch` increments.
     let epoch: u64 = marrow.WorldRead.appearance_epoch()
-    if epoch != sl[0u64].app_cache.epoch {
-        sl[0u64].app_cache.epoch = epoch
-        sl[0u64].app_cache.invalidate()
-        sl[0u64].biome_cache.invalidate_tints()
+    if epoch != sl[0u64].map_color_cache.epoch {
+        sl[0u64].map_color_cache.epoch = epoch
+        sl[0u64].map_color_cache.invalidate()
+        sl[0u64].biome_cache.invalidate_climate()
         sl[0u64].particles_dirty = true
         sl[0u64].atlas_dirty = true
         sl[0u64].atlas_upload_failed = false
@@ -431,6 +577,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     let drev: u64 = marrow.Data.data_revision()
     if drev != sl[0u64].last_data_rev && sl[0u64].last_data_rev != 0u64 {
         sl[0u64].block_cache.invalidate()
+        sl[0u64].map_color_cache.invalidate()
         sl[0u64].height_cache.clear()
         sl[0u64].biome_cache.reset()
     }
@@ -447,13 +594,32 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         let rbh: u64 = sl[0u64].known.reg_biome
         sl[0u64].biome_cache.ensure_loaded(rbh)
     }
+    if !sl[0u64].particle_types_loaded && (wt % 10u64) == 0u64 {
+        ensure_particle_types_loaded(mut sl[0u64])
+    }
+
+    let p_status: ParticleStatus = particle_status_from_i32(
+        marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_PARTICLES) ?? marrow.PARTICLE_STATUS_ALL,
+    )
+    let w_radius: i32 = clamp_i32(
+        marrow.Ui.client_option_int_get(marrow.CLIENT_OPT_WEATHER_RADIUS) ?? DEFAULT_WEATHER_RADIUS,
+        3i32, 10i32,
+    )
+    sl[0u64].last_particle_status = p_status
+    sl[0u64].last_weather_radius = w_radius
 
     let wi: marrow.WorldInfo = marrow.WorldRead.world_info(dim) ?? marrow.world_info_empty()
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
     let cstate: marrow.CameraState = marrow.Gpu.camera_state()
     let atmo: marrow.AtmosphereInfo = marrow.Gpu.atmosphere_info()
     let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
-    // If camera_pose is still at (0,0,0) before first frame, fall back to player eye pos.
+    let pbx: i32 = floor_i32(ppos.x)
+    let pby: i32 = floor_i32(ppos.y)
+    let pbz: i32 = floor_i32(ppos.z)
+
+    let p_bs: BiomeSample = sl[0u64].biome_cache.sample_at(dim, pbx, pby, pbz)
+    let can_weather: bool = if p_bs.valid { p_bs.can_have_weather } else { true }
+
     let eff_cam: marrow.CameraPose = if (cstate.flags & marrow.CAMERA_FLAG_INITIALIZED) != 0u8
         || cam.x != 0.0f64 || cam.y != 0.0f64 || cam.z != 0.0f64
     {
@@ -466,7 +632,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         c
     }
 
-    let env: TickEnv = build_tick_env(sl[0u64], dim, wi, vitals, eff_cam, cstate, atmo)
+    let env: TickEnv = build_tick_env(sl[0u64], dim, wi, vitals, eff_cam, cstate, atmo, p_status, w_radius, can_weather)
     sl[0u64].last_cloud_height = env.cloud_height
     sl[0u64].cam_vx = env.cam_vx
     sl[0u64].cam_vy = env.cam_vy
@@ -476,10 +642,32 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
         sky_factor: compute_sky_factor(dim, wi.day_time, env.rain, env.thunder)
     }
 
-    // Pause gate (exact `Minecraft.isPaused()` awaits GAP-VIS-01).
-    let paused: bool = sl[0u64].pause_screen_open || (sl[0u64].config_screen.open && sl[0u64].config_screen.opened_over_menu)
+    // Keep vanilla weather suppression, water-particle tint rules, and splash intercept synced.
+    sync_host_weather_and_tints(mut sl[0u64], env.rain, env.shaders_active)
+
+    // Update per-tick wind acceleration for `PARTICLE_FLAG_WIND_COUPLED` `REGISTERED` particles
+    // (and invoke `ParticleEngine.clearParticles()` when `perf.particle_amount` changed).
+    let (wx, wz): (f32, f32) = get_wind(
+        sl[0u64].config.wind.strength, sl[0u64].config.wind.gust_frequency,
+        sl[0u64].config.wind.modulation_speed, sl[0u64].config.wind.y_level_adjustment,
+        env.game_time, env.cam_x, env.cam_y, env.cam_z,
+    )
+    let wflags: u32 = if sl[0u64].pending_clear_all_particles { marrow.PARTICLE_WIND_FLAG_CLEAR_ALL } else { 0u32 }
+    let cwx: f32 = math.clamp_f32(wx, -marrow.PARTICLE_WIND_MAX_ACCEL, marrow.PARTICLE_WIND_MAX_ACCEL)
+    let cwz: f32 = math.clamp_f32(wz, -marrow.PARTICLE_WIND_MAX_ACCEL, marrow.PARTICLE_WIND_MAX_ACCEL)
+    if marrow.Gpu.set_client_particle_wind(cwx, 0.0f32, cwz, wflags) {
+        sl[0u64].pending_clear_all_particles = false
+    }
+
+    // Exact `Minecraft.isPaused()` (singleplayer pause only; keeps ticking on multiplayer servers).
+    let hud_paused: bool = match marrow.Ui.hud_bars() {
+        .Some(hb) => (hb.flags & marrow.HUD_BAR_FLAG_PAUSED) != 0u32,
+        .None => false,
+    }
+    let paused: bool = (cstate.flags & marrow.CAMERA_FLAG_PAUSED) != 0u8 || hud_paused
+    sl[0u64].last_paused = paused
     if !paused {
-        step_simulation(mut sl[0u64], env, floor_i32(ppos.x), floor_i32(ppos.y), floor_i32(ppos.z))
+        step_simulation(mut sl[0u64], env, pbx, pby, pbz)
     }
 
     sync_debug_entries(mut sl[0u64])
@@ -489,22 +677,24 @@ priv fn render_live_vfx(mut st: LiveState, cam: marrow.CameraPose) needs { marro
     let pd: i32 = st.config.perf.particle_distance
     let sr: i32 = st.config.perf.surface_range
     let max_d: f32 = (if sr > pd { sr } else { pd }).to_f32()
+    let eff_d: f32 = if max_d < 48.0f32 { 48.0f32 } else { max_d }
     let kh: KnownHashes = st.known
     let vx: f64 = st.cam_vx
     let vy: f64 = st.cam_vy
     let vz: f64 = st.cam_vz
     let lenv: LightEnv = st.light_env
     let tid: u32 = st.atlas_tex_id
-    let quads: u64 = st.pool.build_vfx_batch(st.atlas, kh, cam, vx, vy, vz, lenv, max_d)
+    let quads: u64 = st.pool.build_vfx_batch(st.atlas, kh, cam, vx, vy, vz, lenv, eff_d)
     let _sent: u64 = st.pool.submit_vfx_batches(tid, quads)
 }
 
-/// 3D world-render hook (`.WorldRenderInstanced`). Submits back-to-front sorted VFX quads.
+/// 3D world-render hook (`.WorldRenderInstanced`). Submits back-to-front sorted VFX quads
+/// and `WORLD_ITEM_FLAG_BLOCK_STATE` `BlockModel` instances.
 pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu } {
     let .Some(lease) = try_claim_state() else { return }
     defer release_state(move lease)
     let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
-    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 || sl[0u64].atlas_tex_id == 0u32 {
+    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 {
         return
     }
     let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
@@ -546,12 +736,16 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, 
                 saved_parts[i].update_transient()
                 i += 1u64
             }
+            if sl[0u64].particle_types_loaded {
+                validate_registered_particles(mut saved_parts, sl[0u64].particle_type_hashes.view_of())
+            }
             let spr_mod: bool = sl[0u64].config_screen.sprites_modified
             save_config(saved_cfg)
             let _sp: bool = save_custom_particles(saved_parts.view_of(), sl[0u64].pack_particles.view_of())
             sl[0u64].apply_config(move saved_cfg)
             bind_particle_sprites(sl[0u64].atlas, mut saved_parts)
             sl[0u64].particles = move saved_parts
+            sl[0u64].last_tint_sig = TINT_SIG_UNSET
             if spr_mod {
                 sl[0u64].atlas_dirty = true
                 sl[0u64].atlas_upload_failed = false
@@ -599,7 +793,8 @@ pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, mar
                 let _m: bool = marrow.Ui.add_client_message(line, marrow.CLIENT_MSG_SYSTEM)
                 i += 1u64
             }
-            let summary: str = "[ParticleRain] live=${sl[0u64].pool.count}/${sl[0u64].config.perf.particle_amount} tot=${sl[0u64].pool.total_spawned} streaks=${sl[0u64].pool.spawned_streaks} blocks=${sl[0u64].pool.spawned_blocks} regReq=${sl[0u64].pool.total_registered_requested} sndSnow=${sl[0u64].spawner.sounds_played_snow} sndSand=${sl[0u64].spawner.sounds_played_sandstorm} atlas=${sl[0u64].atlas_tex_id}(${sl[0u64].atlas.loaded_count},ws=${sl[0u64].atlas.loaded_weather_sheets}) layers=${sl[0u64].pack_layers_loaded} tags=${sl[0u64].tags_ready}"
+            let ps_name: str = particle_status_name(sl[0u64].last_particle_status)
+            let summary: str = "[ParticleRain] live=${sl[0u64].pool.tracked_count}/${sl[0u64].config.perf.particle_amount} drops=${sl[0u64].pool.water_drop_count} tot=${sl[0u64].pool.total_spawned} streaks=${sl[0u64].pool.spawned_streaks} blocks=${sl[0u64].pool.spawned_blocks} regSp=${sl[0u64].pool.total_registered_spawned}/${sl[0u64].pool.total_registered_requested} wdSp=${sl[0u64].pool.total_water_drops_spawned} intc=${sl[0u64].pool.total_intercepted} sndR=${sl[0u64].spawner.sounds_played_rain} sndS=${sl[0u64].spawner.sounds_played_snow} sndD=${sl[0u64].spawner.sounds_played_sandstorm} sup=${sl[0u64].last_suppress_mask} pStat=${ps_name} wRad=${sl[0u64].last_weather_radius} paused=${sl[0u64].last_paused} atlas=${sl[0u64].atlas_tex_id}(${sl[0u64].atlas.loaded_count},ws=${sl[0u64].atlas.loaded_weather_sheets},sp=${sl[0u64].atlas.has_splash_sprites},rel=${sl[0u64].atlas_reloads}) layers=${sl[0u64].pack_layers_loaded} tags=${sl[0u64].tags_ready} pTypes=${sl[0u64].particle_type_hashes.len()}"
             marrow.Core.log(marrow.LogLevel.Info, summary)
         },
         .BiomeTags => {

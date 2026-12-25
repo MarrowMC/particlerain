@@ -246,3 +246,137 @@ test "sim_commands_debug_biometags_and_custom_particle_commit" {
         on_shutdown()
     }
 }
+
+test "sim_pillar_jk_weather_suppress_tint_wind_intercept_climate_mapcolor_and_pause" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    // Push 4 splash sprites so has_splash_sprites == true and INTERCEPT filter activates.
+    let sp_png: Vec<u8> = make_png(8u32, 8u32, 30u8, 80u8, 240u8, 255u8)
+    let si: u32 = 0u32
+    while si < 4u32 {
+        marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/particle/splash_${si}.png", sp_png.view_of())
+        si += 1u32
+    }
+    marrow.sim_set_registry_ids(sim, prim.id_hash_full(REG_PARTICLE_TYPE), ["minecraft:rain", "minecraft:smoke", "minecraft:cloud", "minecraft:dripping_water"])
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    marrow.sim_set_client_opt_weather_radius(sim, 6i32)
+    marrow.sim_set_client_opt_particles(sim, marrow.PARTICLE_STATUS_MINIMAL)
+
+    let wi: marrow.WorldInfo = marrow.world_info_empty()
+    wi.game_time = 100i64; wi.day_time = 6000i64; wi.rain = 1.0f32; wi.min_y = -64i32; wi.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, wi)
+
+    let bc_sky: marrow.BiomeClimate = marrow.biome_climate_empty()
+    bc_sky.precipitation = marrow.PRECIP_SNOW
+    bc_sky.flags = marrow.CLIMATE_FLAG_HAS_PRECIPITATION | marrow.CLIMATE_FLAG_CAN_HAVE_WEATHER | marrow.CLIMATE_FLAG_BLENDED_TINTS
+    bc_sky.base_temp = 0.2f32
+    bc_sky.water_rgb = 0x0043_D5EEu32
+    bc_sky.biome_hash = prim.id_hash_full("minecraft:windswept_hills")
+    let bc_ground: marrow.BiomeClimate = bc_sky
+    bc_ground.precipitation = marrow.PRECIP_RAIN
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 0i32, 0i32, bc_ground)
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 120i32, 0i32, bc_sky)
+    marrow.sim_set_biome_climate(sim, 0i32, 0i32, 64i32, 0i32, bc_ground)
+    marrow.sim_set_heightmap_y(sim, 0i32, marrow.HEIGHTMAP_MOTION_BLOCKING, 0i32, 0i32, 65i32)
+
+    // Sand MapColor id = 2 (MapColor.SAND).
+    marrow.sim_set_block_meta(sim, 42u32, .Some(marrow.BlockMeta {
+        block_hash: prim.id_hash_full("minecraft:sand")
+        block_item_hash: prim.id_hash_full("minecraft:sand")
+        clone_item_hash: prim.id_hash_full("minecraft:sand")
+        fluid_hash: 0u64, fluid_bucket_hash: 0u64
+        host_state_id: 42u32, light_emission: 0u8, flags: 0u8
+        map_color_id: 2u8
+    }))
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].last_suppress_mask == marrow.WEATHER_SUPPRESS_VALID_MASK
+            assert sl[0u64].last_weather_radius == 6i32
+            assert sl[0u64].last_particle_status == .Minimal
+            assert sl[0u64].atlas.has_splash_sprites
+            assert sl[0u64].last_filter_on
+            assert sl[0u64].particle_types_loaded && sl[0u64].particle_type_hashes.len() == 4u64
+
+            // MapColorCache returns exact MapColor.SAND (id=2) NORMAL brightness.
+            let sand_rgb: u32 = sl[0u64].map_color_cache.map_rgb(42u32)
+            assert sand_rgb == marrow.map_color_rgb(2u8, marrow.MAP_COLOR_BRIGHTNESS_NORMAL)
+            assert sand_rgb != 0u32
+
+            // useHeightmapTemp: sky=120 is SNOW, ground=64 is RAIN.
+            let samp: BiomeSample = sl[0u64].biome_cache.sample(0i32, 0i32, 120i32, 0i32, 64i32)
+            assert samp.valid && samp.precipitation == .Rain && samp.water_rgb == 0x0043_D5EEu32 && samp.can_have_weather
+
+            // Validate unknown registeredParticleId falls back to minecraft:cloud.
+            let bad: ParticleData = ParticleData.defaults()
+            bad.particle_style = .Registered
+            bad.registered_particle_id = "minecraft:does_not_exist"
+            bad.update_transient()
+            let tmp: Vec<ParticleData> = [move bad]
+            validate_registered_particles(mut tmp, sl[0u64].particle_type_hashes.view_of())
+            assert tmp[0u64].registered_particle_hash == sl[0u64].known.part_cloud
+
+            // Queue and flush a wind-coupled REGISTERED particle.
+            sl[0u64].pool.queue_registered(sl[0u64].known.part_smoke, 1.0f64, 66.0f64, 2.0f64, -0.1f64, 0.0f64, -0.1f64, 0.5f32, true)
+            assert sl[0u64].pool.flush_registered_spawns() == 1u32
+
+            // Changing particle_amount triggers PARTICLE_WIND_FLAG_CLEAR_ALL on next tick.
+            let nc: ConfigData = clone_config(sl[0u64].config)
+            nc.perf.particle_amount = 800i32
+            sl[0u64].apply_config(move nc)
+            assert sl[0u64].pending_clear_all_particles
+            release_state(move lease)
+        }
+    }
+
+    // Verify SimHost recorded weather suppress, 6 tint rules, and wind-coupled spawn.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.client_vfx.weather_suppress_mask == marrow.WEATHER_SUPPRESS_VALID_MASK
+        assert s.client_vfx.tint_rules.len() == 6u64
+    })
+    let spawned: Vec<marrow.SimClientParticle> = marrow.sim_spawned_client_particles(sim)
+    assert spawned.len() == 1u64
+    assert (spawned[0u64].flags & marrow.PARTICLE_FLAG_WIND_COUPLED) != 0u32
+    assert spawned[0u64].extra == (0.5f32).to_bits().to_u64()
+
+    // Push an intercepted vanilla `minecraft:splash` while paused -> must NOT drain until unpaused.
+    let ip: marrow.InterceptedParticle = marrow.intercepted_particle_empty()
+    ip.particle_hash = prim.id_hash_full("minecraft:splash")
+    ip.pos = marrow.Vec3d { x: 0.5f64, y: 0.5f64, z: 0.5f64 }
+    assert marrow.sim_push_intercepted_particle(sim, 0u32, ip)
+
+    marrow.sim_set_paused(sim, true)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].last_paused
+            assert !sl[0u64].pending_clear_all_particles
+            assert sl[0u64].pool.total_intercepted == 0u64
+            release_state(move lease)
+        }
+    }
+
+    marrow.sim_set_paused(sim, false)
+    provide { marrow.SimHost(sim) } {
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].last_paused
+            assert sl[0u64].pool.total_intercepted == 1u64
+            assert sl[0u64].pool.total_water_drops_spawned == 1u64
+            release_state(move lease)
+        }
+        on_shutdown()
+    }
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.client_vfx.weather_suppress_mask == 0u32
+        assert s.client_vfx.tint_rules.len() == 0u64
+        assert s.client_vfx.wind_clear_count >= 1u32
+    })
+}
