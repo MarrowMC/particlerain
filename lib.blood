@@ -12,7 +12,7 @@ pub const MOD_ID: str = "particlerain"
 /// Minecraft resource namespace (matches upstream `ParticleRain.MOD_ID`).
 pub const RESOURCE_NS: str = "particlerain"
 /// Port package version.
-pub const MOD_VERSION: str = "0.0.1"
+pub const MOD_VERSION: str = "0.0.2"
 /// Pinned upstream Particle Rain release tag.
 pub const UPSTREAM_VERSION: str = "4.0.5"
 /// Pinned upstream Particle Rain commit SHA on `main`.
