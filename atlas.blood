@@ -16,7 +16,7 @@ namespace particlerain
 //     when `compat.water_tint`.
 //   - `particlerain:textures/particle/{fog_dithered,fog_translucent,horizontal_fog,
 //     new_custom_particle,streak}.png`, `minecraft:textures/particle/generic_0..2.png`,
-//     `minecraft:textures/block/dead_bush.png`, and any extra `spriteLocations` referenced
+//     and any extra `spriteLocations` referenced
 //     by loaded `ParticleData` entries.
 //
 // Layout: `1024x1024` with a two-zone shelf packer:
@@ -57,8 +57,10 @@ pub struct SpriteAtlas {
     pub uvs: Vec<SpriteUv>
     /// `xxh64("ns:path", 0)` parallel to `uvs` (`0` for unnamed fallback slot).
     pub hashes: Vec<u64>
-    /// Resolved `minecraft:block/dead_bush` slot (`NO_SPRITE_SLOT` when absent).
-    pub dead_bush_slot: u16
+    /// Resolved desaturated `particlerain:splash_0..3` slots (for `WaterDropParticle` tinting).
+    pub splash_slots: [u16; 4]
+    /// `true` when all 4 desaturated `splash_0..3` sprites were packed.
+    pub has_splash_sprites: bool
     /// Resolved procedural ripple texture resolution (`4..=256`).
     pub ripple_res: u32
     /// `true` when vanilla `rain.png` and `snow.png` were loaded from `DATA_DOMAIN_CLIENT`.
@@ -73,7 +75,8 @@ pub fn SpriteAtlas.empty() -> SpriteAtlas {
     SpriteAtlas {
         uvs: [SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: inv, v1: inv }]
         hashes: [0u64]
-        dead_bush_slot: NO_SPRITE_SLOT
+        splash_slots: [NO_SPRITE_SLOT; 4]
+        has_splash_sprites: false
         ripple_res: 16u32
         loaded_weather_sheets: false
         loaded_count: 0u32
@@ -631,17 +634,21 @@ pub fn build_atlas_from_resources(
     }
 
     // 4. Desaturated splash_0..3 when water_tint is enabled (matches SpriteLoaderMixin).
+    let splash_slots: [u16; 4] = [NO_SPRITE_SLOT; 4]
+    let splash_ok: u32 = 0u32
     if cfg.compat.water_tint {
         let si: u32 = 0u32
         while si < 4u32 {
-            if pack_png_resource(mut b, "particlerain:splash_${si}", "minecraft:textures/particle/splash_${si}.png", true).is_some() {
+            if pack_png_resource(mut b, "particlerain:splash_${si}", "minecraft:textures/particle/splash_${si}.png", true) is .Some(ss) {
+                splash_slots[si.to_u64()] = ss
+                splash_ok += 1u32
                 loaded += 1u32
             }
             si += 1u32
         }
     }
 
-    // 5. Remaining bundled Particle Rain sprites + default vanilla generic_0..2 + dead_bush.
+    // 5. Remaining bundled Particle Rain sprites + default vanilla generic_0..2.
     let builtins: [str; 7] = [
         "particlerain:fog_translucent",
         "particlerain:horizontal_fog",
@@ -659,11 +666,6 @@ pub fn build_atlas_from_resources(
             }
         }
         bi += 1u64
-    }
-
-    let db_slot: u16 = match pack_png_resource(mut b, "minecraft:block/dead_bush", "minecraft:textures/block/dead_bush.png", false) {
-        .Some(s) => { loaded += 1u32; s },
-        .None => NO_SPRITE_SLOT,
     }
 
     // 6. Any extra spriteLocations referenced by resource-pack or user-created particles.
@@ -689,7 +691,8 @@ pub fn build_atlas_from_resources(
     let atlas: SpriteAtlas = SpriteAtlas {
         uvs: b.uvs
         hashes: b.hashes
-        dead_bush_slot: db_slot
+        splash_slots: splash_slots
+        has_splash_sprites: splash_ok == 4u32
         ripple_res: rip_res
         loaded_weather_sheets: got_rain && got_snow
         loaded_count: loaded

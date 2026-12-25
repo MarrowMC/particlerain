@@ -344,10 +344,73 @@ test "hot_path_zero_heap_allocs_spawn_and_vfx_pack" {
         cam_x: 0.0f64, cam_y: 65.0f64, cam_z: 0.0f64,
         cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64,
         fov_deg: 70.0f32, cloud_height: 192i32, shaders_active: false, weather_radius: 10i32,
+        particle_status: .All, can_have_weather: true,
     }
     let cam: marrow.CameraPose = marrow.camera_pose_empty()
     cam.y = 65.0f64
     let rng: JavaRandom = JavaRandom.from_seed(7u64)
     let q: u64 = budget_spawn_and_pack(mut pool, atlas, kh, data, cfg.wind, env, cam, mut rng)
     assert q == 1u64
+}
+
+test "weather_suppress_mask_tint_rule_and_block_state_flag" {
+    let cfg: ConfigData = ConfigData.defaults()
+    // Default suppresses rain render, snow render, splashes, and vanilla rain sound.
+    assert compute_weather_suppress_mask(cfg.compat) == marrow.WEATHER_SUPPRESS_VALID_MASK
+    cfg.compat.render_default_rain = true
+    assert (compute_weather_suppress_mask(cfg.compat) & marrow.WEATHER_SUPPRESS_RAIN_RENDER) == 0u32
+    assert (compute_weather_suppress_mask(cfg.compat) & marrow.WEATHER_SUPPRESS_SNOW_RENDER) != 0u32
+    assert (compute_weather_suppress_mask(cfg.compat) & marrow.WEATHER_SUPPRESS_RAIN_SOUND) != 0u32
+    cfg.compat.render_default_snow = true
+    cfg.compat.do_default_splashing = true
+    assert compute_weather_suppress_mask(cfg.compat) == marrow.WEATHER_SUPPRESS_RAIN_SOUND
+
+    // Tint rule inverts tintMix because Mc264WeatherControl computes lerp(mix, rgb, waterRgb).
+    let defs: Vec<ParticleData> = default_pack_particles()
+    let (m0, rgb0, mix0) = compute_rain_tint_rule(cfg, defs.view_of(), 1.0f32, false)
+    assert m0 == marrow.PARTICLE_TINT_BIOME_WATER_LERP
+    assert rgb0 == UPSTREAM_FOG_COLOR_RGB
+    assert approx_eq(mix0, 0.4f32, 0.0001f32)
+
+    // Shaderpack + dontTintWithShaders -> fixed white.
+    let (ms, rgbs, _) = compute_rain_tint_rule(cfg, defs.view_of(), 1.0f32, true)
+    assert ms == marrow.PARTICLE_TINT_FIXED_RGB && rgbs == 0x00FF_FFFFu32
+
+    // waterTint = false -> clear.
+    cfg.compat.water_tint = false
+    let (mc, _, _) = compute_rain_tint_rule(cfg, defs.view_of(), 1.0f32, false)
+    assert mc == marrow.PARTICLE_TINT_CLEAR
+
+    // BlockModel (shrub) stages WORLD_ITEM_FLAG_BLOCK_STATE | AUTO_LIGHT, not VFX quads.
+    let pool: ParticlePool = ParticlePool.new()
+    let atlas: SpriteAtlas = SpriteAtlas.empty()
+    let kh: KnownHashes = KnownHashes.new()
+    let shrub_i: u64 = find_particle_idx(defs.view_of(), "shrub") ?? 0u64
+    let env: TickEnv = TickEnv {
+        dim: 0i32, game_time: 10i64, min_y: -64i32, max_y: 319i32,
+        rain: 1.0f32, thunder: 0.0f32, is_thundering: false,
+        cam_x: 0.0f64, cam_y: 80.0f64, cam_z: 0.0f64,
+        cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64,
+        fov_deg: 70.0f32, cloud_height: 192i32, shaders_active: false,
+        weather_radius: 10i32, particle_status: .All, can_have_weather: true,
+    }
+    let rng: JavaRandom = JavaRandom.from_seed(42u64)
+    assert pool.spawn(100i32, shrub_i.to_u16(), defs[shrub_i], .BlockModel, .Up, 0.0f64, 81.0f64, 5.0f64, 1.0f32, 1.0f32, 1.0f32, 2.0f32, 0u8, 15u8, 0u16, cfg.wind, env, mut rng)
+    // WaterDrop does not consume tracked_count.
+    assert pool.spawn_water_drop(false, 1.0f64, 81.0f64, 5.0f64, 0.0f64, 0.0f64, 0.0f64, 0.5f32, 0.8f32, 0.9f32, 0u8, 15u8, 0u16, 0.1f32, 0.2f32, cfg.wind, env, mut rng)
+    assert pool.tracked_count == 1u64 && pool.water_drop_count == 1u64 && pool.count == 2u64
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    cam.y = 80.0f64
+    let quads: u64 = pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv { dim: 0i32, sky_factor: 1.0f32 }, 64.0f32)
+    assert quads == 1u64
+    assert pool.world_item_count == 1u64
+    assert pool.world_items[0u64].item_hash == kh.blk_dead_bush
+    assert (pool.world_items[0u64].flags & marrow.WORLD_ITEM_FLAG_BLOCK_STATE) != 0u16
+
+    // ParticleStatus gating.
+    assert !should_emit_for_status(.Minimal, mut rng)
+    assert should_emit_for_status(.All, mut rng)
+    assert particle_status_from_i32(2i32) == .Minimal
+    assert particle_status_from_i32(1i32) == .Decreased
+    assert precip_from_sdk(marrow.PRECIP_SNOW) == .Snow
 }

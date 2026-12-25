@@ -46,7 +46,7 @@ priv const CFG_LIST_ROW_H: f32 = 18.0f32
 priv const CFG_SECTION_H: f32 = 16.0f32
 priv const CFG_CTRL_H: f32 = 16.0f32
 priv const CFG_SLIDER_W: f32 = 116.0f32
-priv const CFG_CYCLE_W: f32 = 128.0f32
+priv const CFG_CYCLE_W: f32 = 164.0f32
 priv const CFG_INPUT_W: f32 = 96.0f32
 priv const CFG_WIDE_INPUT_W: f32 = 148.0f32
 priv const CFG_RESET_W: f32 = 16.0f32
@@ -213,6 +213,10 @@ pub struct ConfigScreenState {
     pub block_sug_loaded: bool
     /// `true` once `biome_suggestions` was loaded for this screen open.
     pub biome_sug_loaded: bool
+    /// Cached `minecraft:particle_type` IDs (for `SupplyParticleTypes` validation/suggestions).
+    pub particle_suggestions: Vec<str>
+    /// `true` once `particle_suggestions` was loaded for this screen open.
+    pub particle_sug_loaded: bool
     /// Vertical scroll offset inside the recessed list well.
     pub scroll_y: f32
     /// `true` when any text input held focus on the last frame.
@@ -249,6 +253,8 @@ pub fn ConfigScreenState.new() -> ConfigScreenState {
         biome_suggestions: Vec.new<str>()
         block_sug_loaded: false
         biome_sug_loaded: false
+        particle_suggestions: Vec.new<str>()
+        particle_sug_loaded: false
         scroll_y: 0.0f32
         any_input_focused: false
         escape_consumed: false
@@ -285,6 +291,8 @@ pub fn ConfigScreenState.begin_open(
     s.biome_suggestions.clear()
     s.block_sug_loaded = false
     s.biome_sug_loaded = false
+    s.particle_suggestions.clear()
+    s.particle_sug_loaded = false
     s.scroll_y = 0.0f32
     s.any_input_focused = false
     s.escape_consumed = false
@@ -304,6 +312,8 @@ pub fn ConfigScreenState.reset(mut s: ConfigScreenState) {
     s.biome_suggestions.clear()
     s.block_sug_loaded = false
     s.biome_sug_loaded = false
+    s.particle_suggestions.clear()
+    s.particle_sug_loaded = false
     s.scroll_y = 0.0f32
     s.any_input_focused = false
     s.escape_consumed = false
@@ -665,7 +675,9 @@ priv fn render_cycle_row(
     let cw: f32 = if row_r.w > 290.0f32 { CFG_CYCLE_W } else { snap_i(row_r.w * 0.42f32) }
     let c_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - cw), cy, cw, CFG_CTRL_H)
     draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, c_r.x - row_r.x - 8.0f32, row_r.h)
+    marrow.Ui.push_clip(c_r)
     let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, "${id}.cyc", "", options, sel, c_r)
+    marrow.Ui.pop_clip()
     if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_sel, rst_r) {
         next = def_sel
     }
@@ -760,7 +772,7 @@ priv fn compute_content_height(s: ConfigScreenState, sug_count: u64, in_world: b
                 13.0f32 * CFG_ROW_H + 4.0f32
             }
         },
-        .ParticleEdit => particle_edit_content_height(s),
+        .ParticleEdit => particle_edit_content_height(s) + sug_count.to_f32() * CFG_LIST_ROW_H,
         .IgnoreBlocks => {
             let n: u64 = s.draft.compat.weather_ignore_blocks.entries.len()
             let extra: u64 = if !in_world { 1u64 } else { sug_count }
@@ -904,6 +916,9 @@ priv fn ensure_suggestions_loaded(mut s: ConfigScreenState, kh: KnownHashes, in_
         while i < tags.len() { ids.push(tags[i].clone()); i += 1u64 }
         s.biome_suggestions = move ids
         s.biome_sug_loaded = true
+    } else if s.view == .ParticleEdit && s.edit_particle.particle_style == .Registered && !s.particle_sug_loaded {
+        s.particle_suggestions = read_registry_id_list(kh.reg_particle_type)
+        s.particle_sug_loaded = true
     }
 }
 
@@ -975,6 +990,15 @@ pub fn render_config_screen(
         .IgnoreBlocks => filter_suggestions(s.block_suggestions.view_of(), s.add_text),
         .ParticleBlocks => filter_suggestions(s.block_suggestions.view_of(), s.add_text),
         .ParticleBiomes => filter_suggestions(s.biome_suggestions.view_of(), s.add_text),
+        .ParticleEdit => if s.edit_particle.particle_style == .Registered && s.particle_sug_loaded {
+            let norm_ok: bool = match normalize_identifier(s.edit_particle.registered_particle_id) {
+                .Some(n) => has_str(s.particle_suggestions.view_of(), n),
+                .None => false,
+            }
+            if norm_ok { Vec.new<str>() } else { filter_suggestions(s.particle_suggestions.view_of(), s.edit_particle.registered_particle_id) }
+        } else {
+            Vec.new<str>()
+        },
         _ => Vec.new<str>(),
     }
 
@@ -1228,9 +1252,33 @@ pub fn render_config_screen(
             let is_cust: bool = s.edit_particle.particle_style == .Custom
 
             if is_reg {
-                let (fr, _) = render_str_input_row(th, "pr.pe.reg", localize_or("particlerain.registeredParticleId", "Particle to spawn"), mut s.edit_particle.registered_particle_id, s.edit_default.registered_particle_id, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)
+                let reg_rr: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H)
+                let (fr, _) = render_str_input_row(th, "pr.pe.reg", localize_or("particlerain.registeredParticleId", "Particle to spawn"), mut s.edit_particle.registered_particle_id, s.edit_default.registered_particle_id, reg_rr, list_r, alt, mx, my, in_list)
+                if s.particle_sug_loaded && s.particle_suggestions.len() > 0u64 && row_visible(y, CFG_ROW_H, list_r) {
+                    let valid_p: bool = match normalize_identifier(s.edit_particle.registered_particle_id) {
+                        .Some(n) => has_str(s.particle_suggestions.view_of(), n),
+                        .None => false,
+                    }
+                    if !valid_p {
+                        let cy: f32 = snap_i(y + (CFG_ROW_H - CFG_CTRL_H) * 0.5f32)
+                        let iw: f32 = if reg_rr.w > 300.0f32 { CFG_WIDE_INPUT_W } else { snap_i(reg_rr.w * 0.48f32) }
+                        let ix: f32 = snap_i(reg_rr.x + reg_rr.w - CFG_RESET_W - 6.0f32 - iw)
+                        draw_outline_1px(marrow.rect(ix, cy, iw, CFG_CTRL_H), CFG_INVALID_RGBA)
+                    }
+                }
                 if fr { focused = true }
                 y += CFG_ROW_H; alt = !alt
+                let psi: u64 = 0u64
+                while psi < sugs.len() {
+                    if row_visible(y, CFG_LIST_ROW_H, list_r) {
+                        let sr: marrow.Rect = marrow.rect(list_r.x + 2.0f32, snap_i(y + 1.0f32), list_r.w - 4.0f32, CFG_CTRL_H)
+                        if kit_vanilla.mc_button_sdk(th, "pr.pe.psug.${psi}", "+ ${sugs[psi]}", true, sr) {
+                            s.edit_particle.registered_particle_id = sugs[psi].clone()
+                        }
+                    }
+                    y += CFG_LIST_ROW_H
+                    psi += 1u64
+                }
             }
             if is_blk {
                 let (fb, _) = render_str_input_row(th, "pr.pe.blk", localize_or("particlerain.blockId", "Block model"), mut s.edit_particle.block_id, s.edit_default.block_id, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)

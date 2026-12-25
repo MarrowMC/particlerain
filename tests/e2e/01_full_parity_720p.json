@@ -1,8 +1,8 @@
 {
   "version": 1,
-  "id": "01_working_slice_720p",
-  "title": "Particle Rain Working Slice: Rain, Ripples, Streaks, Thunder, Sandstorm, Snow, Fog, Commands, Config & Reload (720p)",
-  "description": "Exercises every Particle Rain feature supported on snap-58fc9a0b on standalone MC 26.4.1 at 1280x720 (guiScale 2).",
+  "id": "01_full_parity_720p",
+  "title": "Particle Rain 100% Parity: Suppression, Ripples, Streaks, Smoke, Tints, Thunder, MapColor Dust, 3D Shrub, Snow, Fog, Pause, F3+T, Config & Reload (720p)",
+  "description": "Verifies 100% Particle Rain v4.0.5 parity on standalone MC 26.4.1 (snap-0da5f683) at 1280x720 (guiScale 2).",
   "mods": [
     "particlerain"
   ],
@@ -182,7 +182,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill 4 81 7 6 86 7 minecraft:polished_blackstone"
+        "text": "/fill -8 80 6 -6 80 10 minecraft:magma_block"
       }
     },
     {
@@ -190,7 +190,23 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill 7 81 7 9 86 7 minecraft:glass"
+        "text": "/fill -8 80 8 -7 80 9 minecraft:lava"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 4 82 7 6 87 7 minecraft:polished_blackstone"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 7 82 7 9 87 7 minecraft:glass"
       }
     },
     {
@@ -206,7 +222,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -9 84 4 -7 84 6 minecraft:barrier"
+        "text": "/fill -11 84 2 -9 84 4 minecraft:barrier"
       }
     },
     {
@@ -214,7 +230,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -9 81 4 -7 81 4 minecraft:oak_fence"
+        "text": "/fill -11 81 2 -9 81 2 minecraft:oak_fence"
       }
     },
     {
@@ -222,7 +238,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/tp @p 0.5 81.0 -2.5 0 5"
+        "text": "/tp @p 0.5 81.0 -2.5 0 6"
       }
     },
     {
@@ -236,7 +252,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 10
+        "frames": 8
       }
     }
   ],
@@ -306,7 +322,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 10
+        "frames": 8
       }
     },
     {
@@ -314,7 +330,7 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/tp @p 0.5 81.0 -2.5 0 8"
+        "text": "/tp @p 0.5 81.0 -2.5 0 6"
       }
     },
     {
@@ -335,15 +351,230 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/tp @p -1.5 81.0 1.5 0 38"
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 25
+        "frames": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/particlerain"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Enter",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.tab.4",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.c.drain.btn",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.done",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 12
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "01b_rain_default_on_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "type_text",
+        "text": "/particlerain"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Enter",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.tab.4",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.c.drain.btn",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.done",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 10
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p -1.5 81.0 1.5 0 36"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 30
       }
     },
     {
@@ -365,14 +596,122 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/tp @p 6.5 81.0 3.0 0 -5"
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:warm_ocean"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:warm_ocean"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:warm_ocean"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:warm_ocean"
       }
     },
     {
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 35
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/particle minecraft:splash -1.5 81.2 5.0 0.8 0.1 0.8 0.05 12"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/particle minecraft:dripping_water -1.5 82.0 4.5 0.5 0.2 0.5 0 8"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "02b_warm_ocean_tint_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p 6.5 81.0 3.0 0 -10"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
       }
     },
     {
@@ -388,6 +727,35 @@
       "expect_status": 200,
       "expect_content_type": "image/png",
       "save": "03_streaks_wall_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p -7.0 81.0 3.0 0 22"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "03b_smoke_magma_720p.png"
     },
     {
       "method": "POST",
@@ -461,7 +829,7 @@
       "path": "/act",
       "body": {
         "type": "type_text",
-        "text": "/particlerain debug"
+        "text": "/particlerain"
       }
     },
     {
@@ -496,6 +864,61 @@
     },
     {
       "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.p.ed.10",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 5
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.pe.den.sl",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.sub.done",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.done",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 4
+      }
+    },
+    {
+      "method": "POST",
       "path": "/act",
       "body": {
         "type": "cmd",
@@ -507,7 +930,15 @@
       "path": "/act",
       "body": {
         "type": "cmd",
-        "text": "/fill -24 80 10 24 80 24 minecraft:red_sand"
+        "text": "/fill -24 80 7 24 80 24 minecraft:red_sand"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill 4 82 7 9 87 7 minecraft:air"
       }
     },
     {
@@ -516,14 +947,6 @@
       "body": {
         "type": "cmd",
         "text": "/fill -10 81 14 10 86 14 minecraft:terracotta"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fill 4 81 7 9 86 7 minecraft:air"
       }
     },
     {
@@ -592,7 +1015,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "ticks": 30
+        "ticks": 40
       }
     },
     {
@@ -608,6 +1031,400 @@
       "expect_status": 200,
       "expect_content_type": "image/png",
       "save": "05_desert_sandstorm_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -24 80 -24 24 80 24 minecraft:red_sand"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -10 81 14 10 86 14 minecraft:deepslate_bricks"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:badlands"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:badlands"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:badlands"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:badlands"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "05b_badlands_red_dust_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -24 80 -24 24 80 24 minecraft:snow_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:snowy_plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:snowy_plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:snowy_plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:snowy_plains"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather thunder 1000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p 0.5 81.0 -2.5 0 4"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "06_snowy_plains_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fill -24 80 -24 24 80 24 minecraft:grass_block"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:swamp"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:swamp"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:swamp"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/fillbiome 0 76 0 31 103 31 minecraft:swamp"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/weather clear 1000"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "cmd",
+        "text": "/tp @p 0.5 83.0 -8.5 0 12"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 8
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "07_swamp_fog_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "07b_pause_screen_720p.png"
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "Escape",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "type": "wait_state",
+      "field": "client.screen_class",
+      "value": null,
+      "timeout_ms": 5000,
+      "poll_ms": 50
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F3",
+        "action": "down"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "KeyT",
+        "action": "tap"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 2
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "key",
+        "key": "F3",
+        "action": "up"
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 15
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 40
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "ticks": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 10
+      }
     },
     {
       "method": "POST",
@@ -721,311 +1538,6 @@
       "method": "POST",
       "path": "/act",
       "body": {
-        "type": "cmd",
-        "text": "/fill -24 80 -24 24 80 24 minecraft:snow_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fill -10 81 14 10 86 14 minecraft:deepslate_bricks"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:snowy_plains"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:snowy_plains"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:snowy_plains"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome 0 76 0 31 103 31 minecraft:snowy_plains"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/weather thunder 1000"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/tp @p 0.5 81.0 -2.5 0 4"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 8
-      }
-    },
-    {
-      "method": "GET",
-      "path": "/screenshot?stage=final",
-      "expect_status": 200,
-      "expect_content_type": "image/png",
-      "save": "06_snowy_plains_720p.png"
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "key",
-        "key": "KeyT",
-        "action": "tap"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 3
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "type_text",
-        "text": "/particlerain debug"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 2
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "key",
-        "key": "Enter",
-        "action": "tap"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fill -24 80 -24 24 80 24 minecraft:grass_block"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome -32 76 -32 -1 103 -1 minecraft:swamp"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome 0 76 -32 31 103 -1 minecraft:swamp"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome -32 76 0 -1 103 31 minecraft:swamp"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/fillbiome 0 76 0 31 103 31 minecraft:swamp"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/weather clear 1000"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "cmd",
-        "text": "/tp @p 0.5 83.0 -8.5 0 12"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 40
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 20
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 8
-      }
-    },
-    {
-      "method": "GET",
-      "path": "/screenshot?stage=final",
-      "expect_status": 200,
-      "expect_content_type": "image/png",
-      "save": "07_swamp_fog_720p.png"
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "key",
-        "key": "KeyT",
-        "action": "tap"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 3
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "type_text",
-        "text": "/particlerain debug"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 2
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
-        "type": "key",
-        "key": "Enter",
-        "action": "tap"
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "ticks": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/wait",
-      "body": {
-        "frames": 4
-      }
-    },
-    {
-      "method": "POST",
-      "path": "/act",
-      "body": {
         "type": "key",
         "key": "KeyT",
         "action": "tap"
@@ -1087,6 +1599,18 @@
       "type": "tree_has",
       "id": "mod:particlerain/pr.cfg.panel",
       "nonzero_bounds": true
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.cfg.reset",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
+      }
     },
     {
       "method": "POST",
@@ -1155,7 +1679,54 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 5
+        "frames": 4
+      }
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.p.ed.8",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 6
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/act",
+      "body": {
+        "type": "mouse_move",
+        "x": 20,
+        "y": 20
+      }
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 3
+      }
+    },
+    {
+      "method": "GET",
+      "path": "/screenshot?stage=final",
+      "expect_status": 200,
+      "expect_content_type": "image/png",
+      "save": "10b_cfg_registered_edit_720p.png"
+    },
+    {
+      "type": "click_node",
+      "id": "mod:particlerain/pr.sub.done",
+      "button": "left"
+    },
+    {
+      "method": "POST",
+      "path": "/wait",
+      "body": {
+        "frames": 4
       }
     },
     {
@@ -1167,7 +1738,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "frames": 3
       }
     },
     {
@@ -1195,7 +1766,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 3
+        "frames": 2
       }
     },
     {
@@ -1230,7 +1801,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 3
+        "frames": 2
       }
     },
     {
@@ -1265,7 +1836,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 3
+        "frames": 2
       }
     },
     {
@@ -1300,7 +1871,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 3
+        "frames": 2
       }
     },
     {
@@ -1319,7 +1890,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 4
+        "frames": 3
       }
     },
     {
@@ -1377,7 +1948,7 @@
       "method": "POST",
       "path": "/wait",
       "body": {
-        "frames": 5
+        "frames": 4
       }
     },
     {

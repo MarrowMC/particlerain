@@ -90,11 +90,11 @@ pub struct WindOptions {
 
 /// Upstream `ConfigData.CompatibilityOptions` (excluding Fabric-only `syncRegistries`).
 pub struct CompatibilityOptions {
-    /// Render vanilla rain columns (default `false`; suppression awaits `GAP-PR-01`).
+    /// Render vanilla rain columns (default `false`; suppressed via `Gpu.set_weather_suppress`).
     pub render_default_rain: bool
-    /// Render vanilla snow columns (default `false`; suppression awaits `GAP-PR-01`).
+    /// Render vanilla snow columns (default `false`; suppressed via `Gpu.set_weather_suppress`).
     pub render_default_snow: bool
-    /// Spawn vanilla weather splash particles (default `false`; suppression awaits `GAP-PR-01`).
+    /// Spawn vanilla weather splash particles (default `false`; suppressed via `Gpu.set_weather_suppress`).
     pub do_default_splashing: bool
     /// Tint rain/water particles with biome water + fog color (default `true`).
     pub water_tint: bool
@@ -461,6 +461,40 @@ pub fn ParticleData.update_transient(mut d: ParticleData) {
             .None => false,
         }
         d.sprite_is_rain.push(is_r)
+        i += 1u64
+    }
+}
+
+/// Validates `registered_particle_id` on every `REGISTERED` entry against `valid_hashes`
+/// (loaded from `minecraft:particle_type`). Matches upstream `ParticleData.setPresetParticle`,
+/// logging a warning and falling back to `minecraft:cloud` on unknown IDs.
+pub fn validate_registered_particles(mut particles: Vec<ParticleData>, valid_hashes: [u64]) needs { marrow.Core } {
+    if valid_hashes.len() == 0u64 { return }
+    let cloud_h: u64 = prim.id_hash_full("minecraft:cloud")
+    let i: u64 = 0u64
+    while i < particles.len() {
+        if particles[i].particle_style == .Registered {
+            let h: u64 = match normalize_identifier(particles[i].registered_particle_id) {
+                .Some(norm) => prim.id_hash_full(norm),
+                .None => 0u64,
+            }
+            let found: bool = false
+            let j: u64 = 0u64
+            while j < valid_hashes.len() {
+                if valid_hashes[j] == h {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                particles[i].registered_particle_hash = h
+            } else {
+                let bad: str = particles[i].registered_particle_id.clone()
+                marrow.Core.log(marrow.LogLevel.Warn, "Incorrect configuration: ${bad} is not a valid particle")
+                particles[i].registered_particle_hash = cloud_h
+            }
+        }
         i += 1u64
     }
 }
