@@ -1,0 +1,248 @@
+namespace particlerain
+
+// `marrow.SimHost` integration tests: lifecycle, `.bcfg` round-trip, old configVersion
+// migration, corrupt config recovery, `SCREEN_EVENT_OPEN_CONFIG` (Mod Menu over TitleScreen),
+// 5-tab config screen + `ParticleEdit` + `Whitelist` rendering at 720p & 3440x1440,
+// `/particlerain [debug|biometags]`, stacked `particles.json` & dynamic `1024x1024` atlas
+// loading, `Gpu.vfx_draw` submission, `DEBUG_SCREEN_ENTRY` registration, and `on_shutdown` cleanup.
+
+priv fn make_sim_vitals() -> marrow.PlayerVitals {
+    let v: marrow.PlayerVitals = marrow.player_vitals_empty()
+    v.health = 20.0f32
+    v.max_health = 20.0f32
+    v.food = 20u32
+    v.flags = marrow.PLAYER_FLAG_ON_GROUND
+    v
+}
+
+priv fn make_png(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let px: Vec<u8> = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    let i: u64 = 0u64
+    while i < w.to_u64() * h.to_u64() {
+        px[i * 4u64] = r
+        px[i * 4u64 + 1u64] = g
+        px[i * 4u64 + 2u64] = b
+        px[i * 4u64 + 3u64] = a
+        i += 1u64
+    }
+    image.encode_png_rgba8(w, h, px.view_of(), false)
+}
+
+test "sim_lifecycle_config_roundtrip_and_version_reset" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        let c: ConfigData = ConfigData.defaults()
+        c.perf.particle_amount = 900i32
+        c.sound.snow_volume = 0.45f32
+        c.wind.strength = -0.05f32
+        c.compat.water_tint = false
+        c.compat.ripple_res = 32i32
+        c.compat.weather_ignore_blocks = Whitelist.from_entries(true, ["minecraft:barrier", "#minecraft:fences"])
+        save_config(c)
+        let loaded: ConfigData = load_config()
+        assert loaded.perf.particle_amount == 900i32
+        assert loaded.sound.snow_volume > 0.44f32 && loaded.sound.snow_volume < 0.46f32
+        assert loaded.wind.strength < -0.04f32
+        assert !loaded.compat.water_tint
+        assert loaded.compat.ripple_res == 32i32
+        assert loaded.compat.weather_ignore_blocks.entries.len() == 2u64
+
+        // Corrupt numeric values fall back safely.
+        marrow.Save.cfg_set("perf.particle_amount", "not_a_number")
+        marrow.Save.cfg_set("particles_json", "{broken")
+        let rec: ConfigData = load_config()
+        assert rec.perf.particle_amount == 1500i32
+        on_config_reload()
+
+        // Older configVersion (< 8) resets to defaults (matches ConfigManager.load).
+        marrow.Save.cfg_set("config_version", "7")
+        marrow.Save.cfg_set("compat.ripple_res", "128")
+        let migrated: ConfigData = load_config()
+        assert migrated.compat.ripple_res == 16i32
+        assert migrated.compat.water_tint
+
+        on_shutdown()
+    }
+}
+
+test "sim_open_config_over_title_and_render_all_views_dual_res" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+    }
+
+    // Wrong target mod hash is ignored.
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+        screen_kind: marrow.SCREEN_KIND_TITLE
+        flags: marrow.SCREEN_EV_HAS_PARENT
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full("other_mod"),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert !sl[0u64].config_screen.open
+            release_state(move lease)
+        }
+    }
+
+    // Matching target opens over TitleScreen (no player_vitals).
+    marrow.sim_set_screen_event(sim, .Some(marrow.ScreenLifecycleEvent {
+        kind: marrow.SCREEN_EVENT_OPEN_CONFIG
+        screen_kind: marrow.SCREEN_KIND_TITLE
+        flags: marrow.SCREEN_EV_HAS_PARENT
+        width: 640u16, height: 360u16, class_hash: 1u64, parent_class_hash: 0u64,
+        target_mod_hash: prim.id_hash_full(MOD_ID),
+    }))
+    provide { marrow.SimHost(sim) } {
+        on_screen_lifecycle()
+        // Render all 5 tabs at 640x360 (1280x720 guiScale 2) and sub-views.
+        let t: u32 = 0u32
+        while t < 5u32 {
+            if try_claim_state() is .Some(lease) {
+                let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+                assert sl[0u64].config_screen.open
+                sl[0u64].config_screen.active_tab = t
+                sl[0u64].config_screen.view = .Main
+                release_state(move lease)
+            }
+            on_hud_2d()
+            t += 1u32
+        }
+        // ParticleEdit + Whitelist + SpriteList at 1146x480 (3440x1440 guiScale 3).
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].config_screen.edit_particle = clone_particle_data(sl[0u64].particles[0u64])
+            sl[0u64].config_screen.edit_particle.tint_type = .Custom
+            sl[0u64].config_screen.view = .ParticleEdit
+            release_state(move lease)
+        }
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1146i32
+        s.viewport_h = 480i32
+    })
+    provide { marrow.SimHost(sim) } {
+        on_hud_2d()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].config_screen.view = .IgnoreBlocks
+            release_state(move lease)
+        }
+        on_hud_2d()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            sl[0u64].config_screen.view = .ParticleSprites
+            release_state(move lease)
+        }
+        on_hud_2d()
+        on_shutdown()
+    }
+}
+
+test "sim_atlas_stacked_particles_tick_render_and_shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    let rain_png: Vec<u8> = make_png(8u32, 32u32, 40u8, 100u8, 220u8, 100u8)
+    let snow_png: Vec<u8> = make_png(8u32, 32u32, 255u8, 255u8, 255u8, 255u8)
+    let smoke_png: Vec<u8> = make_png(32u32, 32u32, 200u8, 200u8, 200u8, 255u8)
+    let p_layer0: Vec<u8> = std.bytes.of_str("{\"rain\":{\"gravity\":0.9,\"size\":0.75,\"spriteLocations\":[\"particlerain:rain_0\"],\"tintType\":\"WATER\",\"rotationType\":\"RELATIVE_VELOCITY\"}}")
+    let p_layer1: Vec<u8> = std.bytes.of_str("{\"rain\":{\"size\":1.1},\"extra\":{\"weather\":\"ALWAYS\",\"size\":0.3}}")
+
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/environment/rain.png", rain_png.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/environment/snow.png", snow_png.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "minecraft:textures/particle/big_smoke_0.png", smoke_png.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "particlerain:particles.json", p_layer0.view_of())
+    marrow.sim_push_data_resource(sim, marrow.DATA_DOMAIN_CLIENT, "particlerain:particles.json", p_layer1.view_of())
+
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    let wi: marrow.WorldInfo = marrow.world_info_empty()
+    wi.game_time = 100i64
+    wi.day_time = 6000i64
+    wi.rain = 1.0f32
+    wi.min_y = -64i32
+    wi.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, wi)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            assert sl[0u64].pack_layers_loaded == 2u32
+            assert sl[0u64].particles.len() == 2u64
+            assert sl[0u64].particles[0u64].size > 1.05f32
+            assert sl[0u64].atlas.loaded_weather_sheets
+            assert sl[0u64].atlas.ripple_res == 32u32
+            assert sl[0u64].atlas_tex_id != 0u32
+            assert sl[0u64].debug_entries_registered
+            release_state(move lease)
+        }
+        on_world_render_instanced()
+        on_shutdown()
+    }
+}
+
+test "sim_commands_debug_biometags_and_custom_particle_commit" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer std.sync.Shared.release_mutex<marrow.SimState>(move sim)
+
+    marrow.sim_set_player_vitals(sim, marrow.LOCAL_PLAYER_ID, .Some(make_sim_vitals()))
+    let wi: marrow.WorldInfo = marrow.world_info_empty()
+    wi.game_time = 200i64
+    wi.day_time = 6000i64
+    wi.rain = 1.0f32
+    wi.min_y = -64i32
+    wi.height = 384i32
+    marrow.sim_set_world_info(sim, 0i32, wi)
+
+    provide { marrow.SimHost(sim) } {
+        on_init()
+        on_client_tick()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/particlerain debug"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/particlerain biometags"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.current_command_text = "/particlerain"
+    })
+    provide { marrow.SimHost(sim) } {
+        on_client_command()
+        if try_claim_state() is .Some(lease) {
+            let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+            let facts: Vec<(str, str)> = build_debug_facts(mut sl[0u64])
+            assert facts.len() == 16u64
+            // Adding a custom particle whose ID collides with a pack default appends _custom.
+            sl[0u64].config_screen.edit_particle = ParticleData.defaults()
+            sl[0u64].config_screen.edit_particle.id = "rain"
+            sl[0u64].config_screen.edit_orig_id = ""
+            sl[0u64].config_screen.edit_is_default = false
+            sl[0u64].config_screen.commit_edit_particle()
+            assert find_particle_idx(sl[0u64].config_screen.draft_particles.view_of(), "rain_custom").is_some()
+            release_state(move lease)
+        }
+        on_shutdown()
+    }
+}

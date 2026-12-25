@@ -1,0 +1,618 @@
+namespace particlerain
+
+// Marrow client lifecycle, 20 Hz tick, 3D VFX render, 2D config-screen,
+// screen-lifecycle (`SCREEN_EVENT_OPEN_CONFIG` for Mod Menu), F3 debug entries,
+// and Brigadier `/particlerain [debug|biometags]` command hooks.
+
+/// Parsed client-side `/particlerain` command.
+@derive(Copy, Eq)
+pub enum ClientCommand {
+    /// Not a `/particlerain` command (pass through).
+    Ignore
+    /// Open the native config screen (`/particlerain`).
+    OpenConfig
+    /// Print all 16 upstream debug lines (`/particlerain debug`).
+    Debug
+    /// Print current biome ID and `#tag` list (`/particlerain biometags`).
+    BiomeTags
+    /// Unknown subcommand (print brief usage).
+    Help
+}
+
+/// Parses a client command string (with or without leading `/`).
+pub fn parse_client_command(raw: str) -> ClientCommand {
+    if raw.len() > 256u64 {
+        return .Ignore
+    }
+    let t: str = raw.trim()
+    let body: str = if t.starts_with("/") { t[1u64..t.len()].trim() } else { t }
+    if body == "particlerain" {
+        return .OpenConfig
+    }
+    if !body.starts_with("particlerain ") {
+        return .Ignore
+    }
+    let arg: str = body[13u64..body.len()].trim()
+    if arg.len() == 0u64 { .OpenConfig }
+    else if arg == "debug" { .Debug }
+    else if arg == "biometags" { .BiomeTags }
+    else { .Help }
+}
+
+priv fn reload_particles_from_resources(mut st: LiveState) needs { marrow.Data, marrow.Save, marrow.Core } {
+    let (pack, layers): (Vec<ParticleData>, u32) = load_pack_particles_from_resources()
+    let merged: Vec<ParticleData> = clone_particle_list(pack.view_of())
+    load_custom_particles_into(mut merged)
+    let i: u64 = 0u64
+    while i < merged.len() {
+        merged[i].update_transient()
+        i += 1u64
+    }
+    st.pack_particles = move pack
+    st.particles = move merged
+    st.pack_layers_loaded = layers
+    st.particles_dirty = false
+    bind_particle_sprites(st.atlas, mut st.particles)
+    let cnt: u64 = st.particles.len()
+    marrow.Core.log(marrow.LogLevel.Info, "Loaded ${cnt} particles (pack layers=${layers})")
+}
+
+priv fn ensure_atlas_uploaded(mut st: LiveState) needs { marrow.Data, marrow.Gpu, marrow.Core } {
+    if !st.atlas_dirty || st.atlas_upload_failed {
+        return
+    }
+    let (atlas, pixels): (SpriteAtlas, Vec<u8>) = build_atlas_from_resources(st.config, st.particles.view_of())
+    let new_tid: u32 = marrow.Gpu.texture_upload_rgba8(ATLAS_SIZE, ATLAS_SIZE, pixels.view_of(), marrow.TEX_FLAG_NEAREST)
+    if new_tid == 0u32 {
+        st.atlas_upload_failed = true
+        marrow.Core.log(marrow.LogLevel.Warn, "Failed to upload 1024x1024 Particle Rain sprite atlas")
+        return
+    }
+    if st.atlas_tex_id != 0u32 {
+        let _old: bool = marrow.Gpu.tex_destroy(st.atlas_tex_id)
+    }
+    let nslots: u64 = atlas.uvs.len()
+    let nloaded: u32 = atlas.loaded_count
+    let rres: u32 = atlas.ripple_res
+    let ws: bool = atlas.loaded_weather_sheets
+    st.atlas = move atlas
+    st.atlas_tex_id = new_tid
+    st.atlas_dirty = false
+    bind_particle_sprites(st.atlas, mut st.particles)
+    marrow.Core.log(marrow.LogLevel.Info, "Uploaded Particle Rain atlas tex=${new_tid} slots=${nslots} loaded=${nloaded} weatherSheets=${ws} rippleRes=${rres}")
+}
+
+priv fn open_config_now(mut st: LiveState, over_menu: bool) -> bool needs { marrow.Ui } {
+    let ok: bool = if over_menu {
+        let flags: u32 = marrow.SCREEN_FLAG_ALLOW_OVER_MENU | marrow.SCREEN_FLAG_PAUSE | marrow.SCREEN_FLAG_MENU_BG
+        marrow.Ui.open_local_screen_ex(CONFIG_SCREEN_ID, flags)
+    } else {
+        marrow.Ui.open_local_screen(CONFIG_SCREEN_ID)
+    }
+    if ok {
+        let cfg_c: ConfigData = clone_config(st.config)
+        let p_c: Vec<ParticleData> = clone_particle_list(st.particles.view_of())
+        let pk_c: Vec<ParticleData> = clone_particle_list(st.pack_particles.view_of())
+        st.config_screen.begin_open(cfg_c, p_c.view_of(), pk_c.view_of(), over_menu)
+    }
+    ok
+}
+
+priv fn reconcile_config_screen(mut st: LiveState) needs { marrow.Ui } {
+    if st.config_screen.pending_open {
+        if !marrow.Ui.gui_screen_open() {
+            let _ok: bool = open_config_now(mut st, false)
+        } else if st.config_screen.pending_ticks > 0u8 {
+            st.config_screen.pending_ticks -= 1u8
+        } else {
+            st.config_screen.pending_open = false
+        }
+    }
+    if st.config_screen.open && !marrow.Ui.is_screen_suspended() {
+        let host_open: bool = marrow.Ui.gui_screen_open()
+        let sid: u32 = marrow.Ui.gui_screen_id()
+        let pause_ok: bool = st.config_screen.opened_over_menu || !st.pause_screen_open
+        if host_open && (sid == CONFIG_SCREEN_ID.to_u32() || sid == 0u32) && pause_ok {
+            st.config_screen.host_seen_open = true
+        } else if st.config_screen.host_seen_open {
+            st.config_screen.reset()
+        } else if st.config_screen.open_grace_ticks > 0u8 {
+            st.config_screen.open_grace_ticks -= 1u8
+        } else {
+            st.config_screen.reset()
+        }
+    }
+}
+
+/// Builds the 16 `(label, value)` debug facts matching upstream `ParticleRain.getDebugLines()`.
+pub fn build_debug_facts(mut st: LiveState) -> Vec<(str, str)> needs { marrow.WorldRead, marrow.Data } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    if !st.in_world { return out }
+    let dim: i32 = st.last_dim
+    let wi: marrow.WorldInfo = marrow.WorldRead.world_info(dim) ?? marrow.world_info_empty()
+    let min_y: i32 = if wi.height > 0i32 { wi.min_y } else { -64i32 }
+    let max_y: i32 = if wi.height > 0i32 { wi.min_y + wi.height - 1i32 } else { 319i32 }
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let bx: i32 = floor_i32(ppos.x)
+    let by: i32 = floor_i32(ppos.y)
+    let bz: i32 = floor_i32(ppos.z)
+    let bs: BiomeSample = st.biome_cache.sample(dim, bx, by, bz, by)
+    let (surf_y, def_y): (i32, i32) = st.height_cache.get_pair(
+        mut st.block_cache, dim, bx, bz, min_y, max_y, st.config.compat.weather_ignore_blocks,
+    )
+    let speed: f32 = std.f64.sqrt(st.cam_vx * st.cam_vx + st.cam_vy * st.cam_vy + st.cam_vz * st.cam_vz).to_f32()
+    let density: i32 = peek_sky_particle_density(st.spawner, st.config.perf, wi.thunder, speed)
+    let is_rain: bool = wi.rain > RAIN_LEVEL_THRESHOLD
+    let wmult: f32 = y_level_wind_multiplier(by.to_f64())
+
+    out.push(("Tracked particles", "${st.pool.count}/${st.config.perf.particle_amount}"))
+    out.push(("after Weather Ticks Left", "${st.spawner.after_weather_ticks_left}"))
+    out.push(("spawn Attempts Until Block FX Idle", "${st.spawner.spawn_attempts_until_block_fx_idle}"))
+    out.push(("ticks Until Sky FX Idle", "${st.spawner.ticks_until_sky_fx_idle}"))
+    out.push(("ticks Until Surface FX Idle", "${st.spawner.ticks_until_surface_fx_idle}"))
+    out.push(("is Raining", format_bool_cfg(is_rain)))
+    out.push(("Biome Precipitation", precip_name(bs.precipitation)))
+    out.push(("Wind multiplier", format_f32_2dp(wmult)))
+    out.push(("Wind source", "particlerain"))
+    out.push(("cloud height", "${st.last_cloud_height}"))
+    out.push(("surface height", "${surf_y}"))
+    out.push(("default surface height", "${def_y}"))
+    out.push(("speed", format_f32_2dp(speed)))
+    out.push(("sky particle density", "${density}"))
+    out.push(("Rain level", format_f32_2dp(wi.rain)))
+    out.push(("Thunder level", format_f32_2dp(wi.thunder)))
+    out
+}
+
+/// Builds the biome-tag lines matching upstream `ParticleRain.getBiomeTags()`.
+pub fn build_biome_tag_lines(mut st: LiveState) -> Vec<str> needs { marrow.WorldRead, marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    if !st.in_world { return out }
+    st.biome_cache.ensure_loaded(st.known.reg_biome)
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    let bx: i32 = floor_i32(ppos.x)
+    let by: i32 = floor_i32(ppos.y)
+    let bz: i32 = floor_i32(ppos.z)
+    let bs: BiomeSample = st.biome_cache.sample(st.last_dim, bx, by, bz, by)
+    let nm: str = st.biome_cache.name_of(bs.biome_id)
+    out.push("${nm} has the following tags:")
+    let tags: Vec<str> = read_entry_tags(marrow.TAG_KIND_BIOME, bs.biome_hash)
+    let i: u64 = 0u64
+    while i < tags.len() {
+        out.push(tags[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+priv fn sync_debug_entries(mut st: LiveState) needs { marrow.Ui, marrow.WorldRead, marrow.Data } {
+    if !st.debug_entries_registered {
+        let _r1: bool = marrow.Ui.debug_register_entry(DEBUG_ENTRY_DEBUG_ID, "", 0u8)
+        let _r2: bool = marrow.Ui.debug_register_entry(DEBUG_ENTRY_BIOME_TAGS_ID, "", 0u8)
+        st.debug_entries_registered = true
+    }
+    let .Some(ds) = marrow.Ui.debug_overlay_state() else { return }
+    if (ds.flags & (marrow.DEBUG_STATE_OVERLAY_VISIBLE | marrow.DEBUG_STATE_SHOW_DEBUG_SCREEN)) == 0u32 {
+        return
+    }
+    if (st.world_ticks % 5u64) != 0u64 {
+        return
+    }
+    let facts: Vec<(str, str)> = build_debug_facts(mut st)
+    let i: u64 = 0u64
+    while i < facts.len() && i < marrow.DEBUG_ENTRY_MAX_FACTS {
+        let _ok: bool = marrow.Ui.debug_set_fact(st.known.dbg_debug, facts[i].0, facts[i].1)
+        i += 1u64
+    }
+    let _cl: bool = marrow.Ui.debug_clear(st.known.dbg_biome_tags)
+    let bt: Vec<str> = build_biome_tag_lines(mut st)
+    let bi: u64 = 0u64
+    while bi < bt.len() && bi < marrow.DEBUG_ENTRY_MAX_FACTS {
+        let _ok: bool = marrow.Ui.debug_set_fact(st.known.dbg_biome_tags, "${bi}", bt[bi])
+        bi += 1u64
+    }
+}
+
+priv fn build_tick_env(st: LiveState, dim: i32, wi: marrow.WorldInfo, vitals: marrow.PlayerVitals, cam: marrow.CameraPose, cstate: marrow.CameraState, atmo: marrow.AtmosphereInfo) -> TickEnv {
+    let min_y: i32 = if wi.height > 0i32 { wi.min_y } else { -64i32 }
+    let max_y: i32 = if wi.height > 0i32 { wi.min_y + wi.height - 1i32 } else { 319i32 }
+    let rain: f32 = sanitize_f32(wi.rain, 0.0f32, 1.0f32, 0.0f32)
+    let thunder: f32 = sanitize_f32(wi.thunder, 0.0f32, 1.0f32, 0.0f32)
+    let fov: f32 = if std.f32.is_finite(cstate.fov_deg) && cstate.fov_deg > 1.0f32 {
+        cstate.fov_deg
+    } else if std.f32.is_finite(cstate.option_fov_deg) && cstate.option_fov_deg > 1.0f32 {
+        cstate.option_fov_deg
+    } else {
+        70.0f32
+    }
+    let ch: i32 = if std.f32.is_finite(atmo.cloud_height) && atmo.cloud_height != 0.0f32 {
+        atmo.cloud_height.to_i32()
+    } else {
+        st.last_cloud_height
+    }
+    let shaders: bool = (atmo.flags & marrow.ATMO_FLAG_BSZP_ZIP) != 0u8
+    TickEnv {
+        dim: dim
+        game_time: wi.game_time
+        min_y: min_y
+        max_y: max_y
+        rain: rain
+        thunder: thunder
+        is_thundering: thunder > THUNDER_LEVEL_THRESHOLD
+        cam_x: cam.x
+        cam_y: cam.y
+        cam_z: cam.z
+        cam_vx: if std.f64.is_finite(vitals.vx) { vitals.vx } else { 0.0f64 }
+        cam_vy: if std.f64.is_finite(vitals.vy) { vitals.vy } else { 0.0f64 }
+        cam_vz: if std.f64.is_finite(vitals.vz) { vitals.vz } else { 0.0f64 }
+        fov_deg: fov
+        cloud_height: ch
+        shaders_active: shaders
+        weather_radius: DEFAULT_WEATHER_RADIUS
+    }
+}
+
+priv fn step_simulation(mut st: LiveState, env: TickEnv, pbx: i32, pby: i32, pbz: i32) needs { marrow.WorldRead, marrow.Data, marrow.Ui } {
+    st.height_cache.sync_tick(env.game_time)
+    st.spawner.sync_weather(env.rain, mut st.rng)
+
+    // Tick existing particles first (matches vanilla ParticleEngine.tick before END_CLIENT_TICK).
+    st.pool.tick_live(
+        st.config, st.particles.view_of(), st.known, env,
+        mut st.block_cache, mut st.biome_cache, mut st.rng,
+    )
+
+    // Block-face FX (matches ClientLevel.doAnimateTick).
+    tick_block_fx_all(
+        mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
+        pbx, pby, pbz,
+        mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+    )
+
+    // Sky & surface FX (matches ParticleSpawner.tick).
+    if st.pool.count < st.config.perf.particle_amount.to_u64() {
+        tick_sky_fx(
+            mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
+            mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+        )
+        tick_surface_fx(
+            mut st.spawner, mut st.pool, st.config, st.particles.view_of(), env,
+            mut st.height_cache, mut st.block_cache, mut st.app_cache, mut st.biome_cache, mut st.rng,
+        )
+        if st.spawner.after_weather_ticks_left > 0i32 {
+            st.spawner.after_weather_ticks_left -= 1i32
+        }
+    }
+
+    // Additional snow & sandstorm weather sounds (`emit_rain_sound = false` until GAP-PR-01
+    // suppresses vanilla `ClientLevel.tickWeatherEffects` rain sounds so rain does not double).
+    tick_weather_sounds(
+        mut st.spawner, st.config, st.known, env, false,
+        mut st.height_cache, mut st.block_cache, mut st.biome_cache,
+    )
+}
+
+/// One-time initialization hook (`.Init`).
+pub fn on_init() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let seed: u64 = marrow.Core.rng_seed() ^ 0x5041_5254_5241_494Eu64
+    sl[0u64].rng = JavaRandom.from_seed(seed)
+    let cfg: ConfigData = load_config()
+    sl[0u64].apply_config(move cfg)
+    load_custom_particles_into(mut sl[0u64].particles)
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+    marrow.Core.log(marrow.LogLevel.Info, "Particle Rain initialized (unofficial Marrow port of v4.0.5)")
+}
+
+/// One-time shutdown hook (`.Shutdown`). Releases the GPU atlas texture and drops state.
+pub fn on_shutdown() needs { marrow.Core, marrow.Gpu } {
+    if try_claim_state() is .Some(lease) {
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].atlas_tex_id != 0u32 {
+            let _ok: bool = marrow.Gpu.tex_destroy(sl[0u64].atlas_tex_id)
+            sl[0u64].atlas_tex_id = 0u32
+        }
+        sl[0u64].reset_world(true)
+        release_state(move lease)
+    }
+    drop_state()
+}
+
+/// Live configuration reload hook (`.ConfigReload`).
+pub fn on_config_reload() needs { marrow.Core, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    let cfg: ConfigData = load_config()
+    sl[0u64].apply_config(move cfg)
+    let merged: Vec<ParticleData> = clone_particle_list(sl[0u64].pack_particles.view_of())
+    load_custom_particles_into(mut merged)
+    bind_particle_sprites(sl[0u64].atlas, mut merged)
+    sl[0u64].particles = move merged
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+}
+
+/// Screen lifecycle hook (`.ScreenLifecycle`). Handles Mod Menu `SCREEN_EVENT_OPEN_CONFIG`
+/// and external screen closes.
+pub fn on_screen_lifecycle() needs { marrow.Core, marrow.Ui, marrow.Save } {
+    let .Some(ev) = marrow.Ui.screen_event() else { return }
+    if ev.kind == marrow.SCREEN_EVENT_OPEN_CONFIG {
+        if ev.target_mod_hash != prim.id_hash_full(MOD_ID) {
+            return
+        }
+        let .Some(lease) = claim_state() else { return }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if !sl[0u64].config_loaded {
+            let cfg: ConfigData = load_config()
+            sl[0u64].apply_config(move cfg)
+            load_custom_particles_into(mut sl[0u64].particles)
+        }
+        sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+        let _ok: bool = open_config_now(mut sl[0u64], true)
+        return
+    }
+    if ev.kind == marrow.SCREEN_EVENT_CLOSE {
+        let .Some(lease) = try_claim_state() else { return }
+        defer release_state(move lease)
+        let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+        if sl[0u64].config_screen.open && sl[0u64].config_screen.host_seen_open && !marrow.Ui.is_screen_suspended() {
+            let sid: u32 = marrow.Ui.gui_screen_id()
+            if !marrow.Ui.gui_screen_open() || (sid != CONFIG_SCREEN_ID.to_u32() && sid != 0u32) {
+                sl[0u64].config_screen.reset()
+            }
+        }
+    }
+}
+
+/// Fixed-rate 20 Hz client tick hook (`.ClientTick`).
+pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.WorldRead, marrow.Data, marrow.Save } {
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: ConfigData = load_config()
+        sl[0u64].apply_config(move cfg)
+        load_custom_particles_into(mut sl[0u64].particles)
+    }
+    sl[0u64].pause_screen_open = read_host_flag("ui.mc_pause_screen")
+    sl[0u64].high_contrast = read_host_flag("ui.high_contrast")
+
+    let .Some(vitals) = marrow.WorldRead.player_vitals(marrow.LOCAL_PLAYER_ID) else {
+        if sl[0u64].in_world {
+            sl[0u64].reset_world(true)
+        } else {
+            reconcile_config_screen(mut sl[0u64])
+        }
+        return
+    }
+
+    let dim: i32 = marrow.WorldRead.player_dim(marrow.LOCAL_PLAYER_ID)
+    let wid: marrow.WorldIdentity = marrow.WorldRead.world_identity()
+    let level_changed: bool = !sl[0u64].in_world
+        || sl[0u64].last_dim != dim
+        || (wid.dim_epoch != 0u64 && wid.dim_epoch != sl[0u64].last_dim_epoch)
+        || (wid.world_epoch != 0u64 && wid.world_epoch != sl[0u64].last_world_epoch)
+    if level_changed {
+        let world_swapped: bool = sl[0u64].in_world && wid.world_epoch != 0u64 && wid.world_epoch != sl[0u64].last_world_epoch
+        sl[0u64].reset_world(world_swapped)
+        sl[0u64].in_world = true
+        sl[0u64].last_dim = dim
+        sl[0u64].last_dim_epoch = wid.dim_epoch
+        sl[0u64].last_world_epoch = wid.world_epoch
+    }
+
+    reconcile_config_screen(mut sl[0u64])
+
+    // Detect client resource reload via `WorldRead.appearance_epoch()` (freshness awaits GAP-FL-03).
+    let epoch: u64 = marrow.WorldRead.appearance_epoch()
+    if epoch != sl[0u64].app_cache.epoch {
+        sl[0u64].app_cache.epoch = epoch
+        sl[0u64].app_cache.invalidate()
+        sl[0u64].biome_cache.invalidate_tints()
+        sl[0u64].particles_dirty = true
+        sl[0u64].atlas_dirty = true
+        sl[0u64].atlas_upload_failed = false
+    }
+    if sl[0u64].particles_dirty {
+        reload_particles_from_resources(mut sl[0u64])
+    }
+    if sl[0u64].atlas_dirty {
+        ensure_atlas_uploaded(mut sl[0u64])
+    }
+
+    let wt: u64 = sl[0u64].world_ticks
+    sl[0u64].world_ticks = wt + 1u64
+
+    let drev: u64 = marrow.Data.data_revision()
+    if drev != sl[0u64].last_data_rev && sl[0u64].last_data_rev != 0u64 {
+        sl[0u64].block_cache.invalidate()
+        sl[0u64].height_cache.clear()
+        sl[0u64].biome_cache.reset()
+    }
+    sl[0u64].last_data_rev = drev
+
+    if !sl[0u64].tags_ready && (wt % 10u64) == 0u64 {
+        if marrow.Data.tag_has(sl[0u64].known.tag_mc_fences, resource.key_from_bits(sl[0u64].known.blk_oak_fence)) {
+            sl[0u64].tags_ready = true
+            sl[0u64].block_cache.invalidate()
+            sl[0u64].height_cache.clear()
+        }
+    }
+    if !sl[0u64].biome_cache.loaded && (wt % 10u64) == 0u64 {
+        let rbh: u64 = sl[0u64].known.reg_biome
+        sl[0u64].biome_cache.ensure_loaded(rbh)
+    }
+
+    let wi: marrow.WorldInfo = marrow.WorldRead.world_info(dim) ?? marrow.world_info_empty()
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    let cstate: marrow.CameraState = marrow.Gpu.camera_state()
+    let atmo: marrow.AtmosphereInfo = marrow.Gpu.atmosphere_info()
+    let ppos: marrow.Vec3d = marrow.WorldRead.player_pos(marrow.LOCAL_PLAYER_ID)
+    // If camera_pose is still at (0,0,0) before first frame, fall back to player eye pos.
+    let eff_cam: marrow.CameraPose = if (cstate.flags & marrow.CAMERA_FLAG_INITIALIZED) != 0u8
+        || cam.x != 0.0f64 || cam.y != 0.0f64 || cam.z != 0.0f64
+    {
+        cam
+    } else {
+        let c: marrow.CameraPose = cam
+        c.x = ppos.x
+        c.y = ppos.y + 1.62f64
+        c.z = ppos.z
+        c
+    }
+
+    let env: TickEnv = build_tick_env(sl[0u64], dim, wi, vitals, eff_cam, cstate, atmo)
+    sl[0u64].last_cloud_height = env.cloud_height
+    sl[0u64].cam_vx = env.cam_vx
+    sl[0u64].cam_vy = env.cam_vy
+    sl[0u64].cam_vz = env.cam_vz
+    sl[0u64].light_env = LightEnv {
+        dim: dim
+        sky_factor: compute_sky_factor(dim, wi.day_time, env.rain, env.thunder)
+    }
+
+    // Pause gate (exact `Minecraft.isPaused()` awaits GAP-VIS-01).
+    let paused: bool = sl[0u64].pause_screen_open || (sl[0u64].config_screen.open && sl[0u64].config_screen.opened_over_menu)
+    if !paused {
+        step_simulation(mut sl[0u64], env, floor_i32(ppos.x), floor_i32(ppos.y), floor_i32(ppos.z))
+    }
+
+    sync_debug_entries(mut sl[0u64])
+}
+
+priv fn render_live_vfx(mut st: LiveState, cam: marrow.CameraPose) needs { marrow.Gpu } {
+    let pd: i32 = st.config.perf.particle_distance
+    let sr: i32 = st.config.perf.surface_range
+    let max_d: f32 = (if sr > pd { sr } else { pd }).to_f32()
+    let kh: KnownHashes = st.known
+    let vx: f64 = st.cam_vx
+    let vy: f64 = st.cam_vy
+    let vz: f64 = st.cam_vz
+    let lenv: LightEnv = st.light_env
+    let tid: u32 = st.atlas_tex_id
+    let quads: u64 = st.pool.build_vfx_batch(st.atlas, kh, cam, vx, vy, vz, lenv, max_d)
+    let _sent: u64 = st.pool.submit_vfx_batches(tid, quads)
+}
+
+/// 3D world-render hook (`.WorldRenderInstanced`). Submits back-to-front sorted VFX quads.
+pub fn on_world_render_instanced() needs { marrow.Core, marrow.Gpu } {
+    let .Some(lease) = try_claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].in_world || sl[0u64].pool.count == 0u64 || sl[0u64].atlas_tex_id == 0u32 {
+        return
+    }
+    let cam: marrow.CameraPose = marrow.Gpu.camera_pose()
+    render_live_vfx(mut sl[0u64], cam)
+}
+
+/// 2D GUI hook (`.Hud2d`). Renders the native Particle Rain configuration screen when open.
+pub fn on_hud_2d() needs { marrow.Core, marrow.Ui, marrow.Input, marrow.Assets, marrow.Data, marrow.Save } {
+    let .Some(lease) = try_claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_screen.open || marrow.Ui.is_screen_suspended() {
+        return
+    }
+    if marrow.Input.key_just_pressed(marrow.KEY_ESCAPE) {
+        if !sl[0u64].config_screen.escape_consumed {
+            if sl[0u64].config_screen.handle_escape() {
+                sl[0u64].config_screen.reset()
+                marrow.Ui.set_focus(0u64)
+                let _cl: bool = marrow.Ui.close_local_screen()
+                return
+            }
+        }
+    } else {
+        sl[0u64].config_screen.escape_consumed = false
+    }
+
+    let kh: KnownHashes = sl[0u64].known
+    let in_w: bool = sl[0u64].in_world
+    let hc: bool = sl[0u64].high_contrast
+    let action: ConfigScreenAction = render_config_screen(mut sl[0u64].config_screen, kh, in_w, hc)
+    match action {
+        .None => {},
+        .SaveAndClose => {
+            let saved_cfg: ConfigData = sanitize_config(sl[0u64].config_screen.draft)
+            let saved_parts: Vec<ParticleData> = clone_particle_list(sl[0u64].config_screen.draft_particles.view_of())
+            let i: u64 = 0u64
+            while i < saved_parts.len() {
+                saved_parts[i].update_transient()
+                i += 1u64
+            }
+            let spr_mod: bool = sl[0u64].config_screen.sprites_modified
+            save_config(saved_cfg)
+            let _sp: bool = save_custom_particles(saved_parts.view_of(), sl[0u64].pack_particles.view_of())
+            sl[0u64].apply_config(move saved_cfg)
+            bind_particle_sprites(sl[0u64].atlas, mut saved_parts)
+            sl[0u64].particles = move saved_parts
+            if spr_mod {
+                sl[0u64].atlas_dirty = true
+                sl[0u64].atlas_upload_failed = false
+            }
+            sl[0u64].config_screen.reset()
+            marrow.Ui.set_focus(0u64)
+            let _cl: bool = marrow.Ui.close_local_screen()
+        },
+        .CancelAndClose => {
+            sl[0u64].config_screen.reset()
+            marrow.Ui.set_focus(0u64)
+            let _cl: bool = marrow.Ui.close_local_screen()
+        },
+    }
+}
+
+/// Client-only `/particlerain` command hook (`.ClientCommand`). Never sent to the server.
+pub fn on_client_command() needs { marrow.Core, marrow.Ui, marrow.WorldRead, marrow.Data, marrow.Save } {
+    let cmd: ClientCommand = parse_client_command(marrow.Core.command_text())
+    if cmd is .Ignore {
+        return
+    }
+    marrow.Core.cancel_event()
+    let .Some(lease) = claim_state() else { return }
+    defer release_state(move lease)
+    let sl: [LiveState] = std.Box.view_of_mut<LiveState>(mut lease.value.inner)
+    if !sl[0u64].config_loaded {
+        let cfg: ConfigData = load_config()
+        sl[0u64].apply_config(move cfg)
+        load_custom_particles_into(mut sl[0u64].particles)
+    }
+    match cmd {
+        .Ignore => {},
+        .OpenConfig => {
+            if !open_config_now(mut sl[0u64], false) {
+                sl[0u64].config_screen.pending_open = true
+                sl[0u64].config_screen.pending_ticks = CONFIG_OPEN_MAX_WAIT_TICKS
+            }
+        },
+        .Debug => {
+            let facts: Vec<(str, str)> = build_debug_facts(mut sl[0u64])
+            let i: u64 = 0u64
+            while i < facts.len() {
+                let line: str = "${facts[i].0}: ${facts[i].1}"
+                let _m: bool = marrow.Ui.add_client_message(line, marrow.CLIENT_MSG_SYSTEM)
+                i += 1u64
+            }
+            let summary: str = "[ParticleRain] live=${sl[0u64].pool.count}/${sl[0u64].config.perf.particle_amount} tot=${sl[0u64].pool.total_spawned} streaks=${sl[0u64].pool.spawned_streaks} blocks=${sl[0u64].pool.spawned_blocks} regReq=${sl[0u64].pool.total_registered_requested} sndSnow=${sl[0u64].spawner.sounds_played_snow} sndSand=${sl[0u64].spawner.sounds_played_sandstorm} atlas=${sl[0u64].atlas_tex_id}(${sl[0u64].atlas.loaded_count},ws=${sl[0u64].atlas.loaded_weather_sheets}) layers=${sl[0u64].pack_layers_loaded} tags=${sl[0u64].tags_ready}"
+            marrow.Core.log(marrow.LogLevel.Info, summary)
+        },
+        .BiomeTags => {
+            let lines: Vec<str> = build_biome_tag_lines(mut sl[0u64])
+            let i: u64 = 0u64
+            while i < lines.len() {
+                let _m: bool = marrow.Ui.add_client_message(lines[i], marrow.CLIENT_MSG_SYSTEM)
+                i += 1u64
+            }
+            marrow.Core.log(marrow.LogLevel.Info, "[ParticleRain] biometags lines=${lines.len()}")
+        },
+        .Help => {
+            let _m: bool = marrow.Ui.add_client_message("Usage: /particlerain [debug|biometags]", marrow.CLIENT_MSG_SYSTEM)
+        },
+    }
+}

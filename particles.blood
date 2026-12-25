@@ -1,0 +1,1260 @@
+namespace particlerain
+
+// Pre-allocated client-side `WeatherParticle` / `CustomParticle` / `StreakParticle` /
+// `BlockDisplayParticle` pool, physics, collision/bounce, fading, all 5 `RotationType`
+// quad builders, 3D crossed-quad `dead_bush` tumbling shrub, and zero-allocation
+// back-to-front `Gpu.vfx_draw` (+ `Gpu.world_item_draw`) submission.
+
+/// Hard pool capacity (matches `MAX_PARTICLE_AMOUNT`).
+pub const MAX_PARTICLES: u64 = 4096u64
+/// Maximum rendered quads per frame (allows 2 crossed quads per `dead_bush` shrub).
+pub const MAX_RENDER_QUADS: u64 = 4096u64
+/// Maximum quads per `Gpu.vfx_draw` call (`512 * 96 = 48 KiB` verts + `12 KiB` indices).
+pub const VFX_CHUNK_QUADS: u64 = 512u64
+/// Byte stride of one 4-vertex `RibbonVertex` quad (`4 * 24 = 96` B).
+pub const VFX_QUAD_BYTES: u64 = 96u64
+/// Maximum queued `REGISTERED` / `dripping_water` spawn requests retained per tick.
+pub const MAX_PENDING_REGISTERED: u64 = 256u64
+/// Maximum non-`dead_bush` `BlockModel` `WorldItemInstance`s staged per frame.
+pub const MAX_WORLD_ITEM_SHRUBS: u64 = 128u64
+
+/// Runtime subtype of a pooled `WeatherParticle`.
+@derive(Copy, Eq)
+pub enum ParticleKind {
+    /// Standard `CustomParticle` sprite quad.
+    Custom
+    /// Wall-sliding `StreakParticle` (`id == "streak"`).
+    Streak
+    /// Tumbling 3D `BlockDisplayParticle` (`ParticleStyle.BlockModel`).
+    BlockModel
+}
+
+/// Cached per-tick lighting environment for vertex-lit `Gpu.vfx_draw` quads.
+@derive(Copy, Eq)
+pub struct LightEnv {
+    /// Active dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// Sky-light brightness factor in `[0.0, 1.0]` (from `day_time` and `rain`/`thunder`).
+    pub sky_factor: f32
+}
+
+/// Per-tick world/camera snapshot passed into `ParticlePool.tick_live` and `spawner`.
+@derive(Copy, Eq)
+pub struct TickEnv {
+    /// Active dimension ID.
+    pub dim: i32
+    /// World `game_time`.
+    pub game_time: i64
+    /// Lowest buildable Y.
+    pub min_y: i32
+    /// Highest buildable Y (`min_y + height - 1`).
+    pub max_y: i32
+    /// Rain level `0.0..=1.0`.
+    pub rain: f32
+    /// Thunder level `0.0..=1.0`.
+    pub thunder: f32
+    /// `true` when `thunder > 0.9` (`Level.isThundering()`).
+    pub is_thundering: bool
+    /// Camera world position.
+    pub cam_x: f64
+    /// Camera world Y.
+    pub cam_y: f64
+    /// Camera world Z.
+    pub cam_z: f64
+    /// Camera-entity (local player) velocity X.
+    pub cam_vx: f64
+    /// Camera-entity velocity Y.
+    pub cam_vy: f64
+    /// Camera-entity velocity Z.
+    pub cam_vz: f64
+    /// Live vertical FOV in degrees (for `distanceScaling == 1.0`).
+    pub fov_deg: f32
+    /// World cloud height in blocks (from `Gpu.atmosphere_info().cloud_height`).
+    pub cloud_height: i32
+    /// `true` when a shaderpack (`ATMO_FLAG_BSZP_ZIP`) is active.
+    pub shaders_active: bool
+    /// `Options.weatherRadius` (`3..=10`, default `10` until `GAP-PR-01`).
+    pub weather_radius: i32
+}
+
+/// Queued client-side vanilla/mod `SimpleParticleType` spawn request
+/// (awaits `GAP-VIS-02` `Gpu.spawn_client_particle` and `GAP-PR-02` per-tick wind).
+@derive(Copy, Eq)
+pub struct PendingRegisteredSpawn {
+    /// `xxh64("ns:path", 0)` of the target `SimpleParticleType`.
+    pub particle_hash: u64
+    /// Spawn X.
+    pub x: f64
+    /// Spawn Y.
+    pub y: f64
+    /// Spawn Z.
+    pub z: f64
+    /// Initial wind-coupled velocity X.
+    pub vx: f64
+    /// Initial velocity Y.
+    pub vy: f64
+    /// Initial wind-coupled velocity Z.
+    pub vz: f64
+}
+
+/// One pooled `WeatherParticle` (flat `Copy` record, zero heap pointers).
+@derive(Copy, Eq)
+pub struct WeatherParticle {
+    /// `true` while active in `[0..pool.count)`.
+    pub alive: bool
+    /// Subtype (`Custom`, `Streak`, `BlockModel`).
+    pub kind: ParticleKind
+    /// Index into `LiveState.particles` (for `animate_sprites` & `streak` `block_list`).
+    pub def_idx: u16
+    /// Current atlas sprite slot.
+    pub sprite_slot: u16
+    /// Previous-tick X.
+    pub xo: f64
+    /// Previous-tick Y.
+    pub yo: f64
+    /// Previous-tick Z.
+    pub zo: f64
+    /// Current X.
+    pub x: f64
+    /// Current Y.
+    pub y: f64
+    /// Current Z.
+    pub z: f64
+    /// Velocity X (blocks/tick).
+    pub xd: f64
+    /// Velocity Y (blocks/tick).
+    pub yd: f64
+    /// Velocity Z (blocks/tick).
+    pub zd: f64
+    /// Previous integer block X.
+    pub obx: i32
+    /// Previous integer block Y.
+    pub oby: i32
+    /// Previous integer block Z.
+    pub obz: i32
+    /// Elapsed ticks.
+    pub age: i32
+    /// Maximum lifetime in ticks.
+    pub lifetime: i32
+    /// Current gravity multiplier (mutated every 10 ticks for `StreakParticle`).
+    pub gravity: f32
+    /// Normal-weather wind strength.
+    pub wind_strength: f32
+    /// Storm wind strength.
+    pub storm_wind_strength: f32
+    /// Bounce multiplier.
+    pub bounciness: f32
+    /// Base unscaled quad half-size.
+    pub base_size: f32
+    /// Previous-tick quad half-size (for smooth interpolation).
+    pub o_quad_size: f32
+    /// Current quad half-size.
+    pub quad_size: f32
+    /// Distance-scaling factor (`0..=1`).
+    pub distance_scaling: f32
+    /// Peak opacity (`0..=1`).
+    pub opacity: f32
+    /// Current alpha (`0..=1`).
+    pub alpha: f32
+    /// Tint red (`0..=1`).
+    pub r: f32
+    /// Tint green (`0..=1`).
+    pub g: f32
+    /// Tint blue (`0..=1`).
+    pub b: f32
+    /// Previous-tick roll (radians).
+    pub o_roll: f32
+    /// Current roll (radians).
+    pub roll: f32
+    /// Per-particle signed rotation variation.
+    pub rot_variation: f32
+    /// Configured `rotationAmount != 0`.
+    pub has_rotation: bool
+    /// Configured `animateSprites`.
+    pub animate_sprites: bool
+    /// Current speed magnitude (blocks/tick).
+    pub speed: f32
+    /// Distance to camera on last tick.
+    pub distance: f32
+    /// Spawn biome `base_temp` (for `crossBiomeBorder`).
+    pub base_temp: f32
+    /// Previous-tick collision shrink progress (`1 -> 0`).
+    pub o_col_prog: f32
+    /// Current collision shrink progress (`1 -> 0`).
+    pub col_prog: f32
+    /// `true` once collision fade/shrink animation has started.
+    pub do_col_anim: bool
+    /// `true` when resting on a solid block (`StreakParticle`).
+    pub on_ground: bool
+    /// Horizontal wall-bounce counter (capped at `MAX_EDGE_BOUNCES`).
+    pub edge_bounces: u8
+    /// Allowed precipitation bitmask.
+    pub precip_mask: u8
+    /// Cached block light (`0..=15`).
+    pub block_light: u8
+    /// Cached sky light (`0..=15`).
+    pub sky_light: u8
+    /// Weather mode (for `getWeatherLevel` fade).
+    pub weather: Weather
+    /// Spawn position mode (for `renderDistance`).
+    pub spawn_pos: SpawnPos
+    /// Fade curve.
+    pub fade_type: FadeType
+    /// Tint mode (for `FOG` live re-tint).
+    pub tint_type: TintType
+    /// Rotation mode.
+    pub rotation_type: RotationType
+    /// Render type.
+    pub render_type: RenderType
+    /// Outward wall face for `StreakParticle`.
+    pub streak_dir: FaceDir
+    /// Target block `xxh64` for `BlockModel`.
+    pub block_hash: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn weather_particle_empty() -> WeatherParticle {
+    WeatherParticle {
+        alive: false
+        kind: .Custom
+        def_idx: 0u16
+        sprite_slot: 0u16
+        xo: 0.0f64, yo: 0.0f64, zo: 0.0f64
+        x: 0.0f64, y: 0.0f64, z: 0.0f64
+        xd: 0.0f64, yd: 0.0f64, zd: 0.0f64
+        obx: 0i32, oby: 0i32, obz: 0i32
+        age: 0i32, lifetime: 1i32
+        gravity: 0.0f32
+        wind_strength: 0.0f32, storm_wind_strength: 0.0f32
+        bounciness: 0.0f32
+        base_size: 0.5f32, o_quad_size: 0.5f32, quad_size: 0.5f32
+        distance_scaling: 0.0f32
+        opacity: 1.0f32, alpha: 0.0f32
+        r: 1.0f32, g: 1.0f32, b: 1.0f32
+        o_roll: 0.0f32, roll: 0.0f32, rot_variation: 0.0f32
+        has_rotation: false, animate_sprites: false
+        speed: 0.0f32, distance: 0.0f32, base_temp: 0.8f32
+        o_col_prog: 1.0f32, col_prog: 1.0f32
+        do_col_anim: false, on_ground: false
+        edge_bounces: 0u8, precip_mask: PRECIP_BIT_RAIN
+        block_light: 0u8, sky_light: 15u8
+        weather: .DuringWeather, spawn_pos: .Sky
+        fade_type: .Distance, tint_type: .None
+        rotation_type: .CopyCamera, render_type: .Translucent
+        streak_dir: .North
+        block_hash: 0u64
+    }
+}
+
+@derive(Copy, Eq)
+priv struct SortEntry {
+    pub idx: u32
+    pub dist_sq: f32
+}
+
+/// Pre-allocated particle pool and per-frame VFX staging buffers.
+pub struct ParticlePool {
+    /// Active particle count (packed densely in `slots[0..count]`).
+    pub count: u64
+    /// Pre-allocated particle slots (`MAX_PARTICLES`).
+    pub slots: Vec<WeatherParticle>
+    /// Back-to-front sort keys (`MAX_PARTICLES`).
+    priv order: Vec<SortEntry>
+    /// Pre-allocated 24-byte `RibbonVertex` buffer (`MAX_RENDER_QUADS * 96` B).
+    pub verts: Vec<u8>
+    /// Pre-allocated index buffer for one `VFX_CHUNK_QUADS` draw (`512 * 6`).
+    pub chunk_indices: Vec<u32>
+    /// Staged `WorldItemInstance`s for non-`dead_bush` `BlockModel` particles.
+    pub world_items: Vec<marrow.WorldItemInstance>
+    /// Number of valid entries in `world_items` for the current frame.
+    pub world_item_count: u64
+    /// Bounded queue of `REGISTERED` / `dripping_water` spawns awaiting `GAP-VIS-02`.
+    pub pending_registered: Vec<PendingRegisteredSpawn>
+    /// Valid count in `pending_registered`.
+    pub pending_reg_count: u64
+    /// Lifetime count of spawned custom/streak/block-model particles.
+    pub total_spawned: u64
+    /// Lifetime count of spawned `StreakParticle`s.
+    pub spawned_streaks: u64
+    /// Lifetime count of spawned `BlockModel` (shrub) particles.
+    pub spawned_blocks: u64
+    /// Lifetime count of requested `REGISTERED` / `dripping_water` spawns.
+    pub total_registered_requested: u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_world_item() -> marrow.WorldItemInstance {
+    marrow.WorldItemInstance {
+        item_hash: 0u64
+        meta_id: 0u32
+        display_ctx: marrow.ITEM_DISPLAY_NONE
+        space: marrow.WORLD_ITEM_SPACE_WORLD
+        block_light: 0u8
+        sky_light: 15u8
+        pos: [0.0f64, 0.0f64, 0.0f64]
+        quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+        scale: [1.0f32, 1.0f32, 1.0f32]
+        flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT
+        pad: 0u16
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn empty_pending_reg() -> PendingRegisteredSpawn {
+    PendingRegisteredSpawn {
+        particle_hash: 0u64
+        x: 0.0f64, y: 0.0f64, z: 0.0f64
+        vx: 0.0f64, vy: 0.0f64, vz: 0.0f64
+    }
+}
+
+/// Allocates a fresh `ParticlePool` with all staging buffers pre-sized.
+pub fn ParticlePool.new() -> ParticlePool {
+    let idxs: Vec<u32> = Vec.with_capacity<u32>(VFX_CHUNK_QUADS * 6u64)
+    let q: u64 = 0u64
+    while q < VFX_CHUNK_QUADS {
+        let base: u32 = (q * 4u64).to_u32()
+        idxs.push(base)
+        idxs.push(base + 1u32)
+        idxs.push(base + 2u32)
+        idxs.push(base)
+        idxs.push(base + 2u32)
+        idxs.push(base + 3u32)
+        q += 1u64
+    }
+    ParticlePool {
+        count: 0u64
+        slots: Vec.filled<WeatherParticle>(MAX_PARTICLES, weather_particle_empty())
+        order: Vec.filled<SortEntry>(MAX_PARTICLES, SortEntry { idx: 0u32, dist_sq: 0.0f32 })
+        verts: Vec.filled<u8>(MAX_RENDER_QUADS * VFX_QUAD_BYTES, 0u8)
+        chunk_indices: move idxs
+        world_items: Vec.filled<marrow.WorldItemInstance>(MAX_WORLD_ITEM_SHRUBS, empty_world_item())
+        world_item_count: 0u64
+        pending_registered: Vec.filled<PendingRegisteredSpawn>(MAX_PENDING_REGISTERED, empty_pending_reg())
+        pending_reg_count: 0u64
+        total_spawned: 0u64
+        spawned_streaks: 0u64
+        spawned_blocks: 0u64
+        total_registered_requested: 0u64
+    }
+}
+
+/// Removes all active particles (matches `ParticleEngineMixin.clearParticles`).
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.clear(mut pool: ParticlePool) {
+    pool.count = 0u64
+    pool.world_item_count = 0u64
+    pool.pending_reg_count = 0u64
+}
+
+/// Records a `REGISTERED` or `dripping_water` spawn request (zero-alloc, bounded).
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.queue_registered(
+    mut pool: ParticlePool,
+    particle_hash: u64,
+    x: f64, y: f64, z: f64,
+    vx: f64, vy: f64, vz: f64,
+) {
+    pool.total_registered_requested += 1u64
+    if pool.pending_reg_count < MAX_PENDING_REGISTERED {
+        pool.pending_registered[pool.pending_reg_count] = PendingRegisteredSpawn {
+            particle_hash: particle_hash
+            x: x, y: y, z: z
+            vx: vx, vy: vy, vz: vz
+        }
+        pool.pending_reg_count += 1u64
+    }
+}
+
+/// Upstream `CustomParticle.getDistanceSize` (includes FOV lock capped at `70` when `distance_scaling == 1.0`).
+@budget(max_heap_allocs: 0)
+pub fn compute_distance_size(base_size: f32, distance: f32, distance_scaling: f32, fov_deg: f32) -> f32 {
+    let size: f32 = base_size + base_size * distance * distance_scaling
+    if distance_scaling < 0.9999f32 {
+        return size
+    }
+    let max_fov: f32 = 70.0f32
+    let eff_fov: f32 = if std.f32.is_finite(fov_deg) && fov_deg > 1.0f32 { fov_deg } else { max_fov }
+    let ratio: f32 = (if eff_fov < max_fov { eff_fov } else { max_fov }) / max_fov
+    size * ratio
+}
+
+/// Upstream `CustomParticle.tickFading` (safe against `lifetime <= 1` and `render_dist <= 0`).
+@budget(max_heap_allocs: 0)
+pub fn compute_fade_alpha(
+    fade_type: FadeType,
+    rotation_type: RotationType,
+    weather: Weather,
+    age: i32,
+    lifetime: i32,
+    opacity: f32,
+    distance: f32,
+    render_dist: f32,
+    off_x: f32,
+    off_y: f32,
+    off_z: f32,
+    rain: f32,
+    thunder: f32,
+) -> f32 {
+    let a: f32 = match fade_type {
+        .InAndOut => {
+            let half: i32 = if lifetime >= 2i32 { lifetime / 2i32 } else { 1i32 }
+            let t: f32 = if age < half {
+                age.to_f32() / half.to_f32()
+            } else {
+                (lifetime - age).to_f32() / half.to_f32()
+            }
+            math.clamp_f32(t, 0.0f32, 1.0f32) * opacity
+        },
+        .Out => {
+            let half: i32 = if lifetime >= 2i32 { lifetime / 2i32 } else { 1i32 }
+            let t: f32 = (lifetime - age).to_f32() / half.to_f32()
+            math.clamp_f32(t, 0.0f32, 1.0f32) * opacity
+        },
+        .Distance => {
+            let rd: f32 = if render_dist > 0.1f32 { render_dist } else { 1.0f32 }
+            let falloff: f32 = 3.0f32
+            let falloff_dist: f32 = rd / falloff
+            let delta: f32 = ((distance + falloff_dist) / falloff_dist) - falloff
+            let t: f32 = math.clamp_f32(delta, 0.0f32, 1.0f32)
+            opacity * (1.0f32 - t)
+        },
+    }
+    if rotation_type == .Vertical {
+        let lz: f64 = std.f64.sqrt((off_x * off_x + off_z * off_z).to_f64())
+        let ang_raw: f32 = std.f64.atan2(off_y.to_f64(), lz).to_f32()
+        let ang: f32 = if ang_raw < 0.0f32 { -ang_raw } else { ang_raw }
+        let clamped: f32 = if ang < QUARTER_PI_F32 { ang } else { QUARTER_PI_F32 }
+        let na: f32 = -(clamped / QUARTER_PI_F32) + 1.0f32
+        if na < a { a = na }
+    } else if rotation_type == .Horizontal {
+        let lz: f64 = std.f64.sqrt((off_x * off_x + off_z * off_z).to_f64())
+        let ang_raw: f32 = std.f64.atan2(off_y.to_f64(), lz).to_f32()
+        let ang: f32 = if ang_raw < 0.0f32 { -ang_raw } else { ang_raw }
+        let clamped: f32 = if ang < 0.4f32 { ang } else { 0.4f32 }
+        let na: f32 = clamped / 0.4f32
+        if na < a { a = na }
+    }
+    math.clamp_f32(a * weather_level(weather, rain, thunder), 0.0f32, 1.0f32)
+}
+
+/// Spawns a `Custom`, `Streak`, or `BlockModel` particle into `pool` (zero heap allocations).
+/// Returns `true` if inserted, `false` if pool is full or `max_amount` is reached.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.spawn(
+    mut pool: ParticlePool,
+    max_amount: i32,
+    def_idx: u16,
+    data: ParticleData,
+    kind: ParticleKind,
+    streak_dir: FaceDir,
+    x: f64, y: f64, z: f64,
+    r: f32, g: f32, b: f32,
+    base_temp: f32,
+    block_light: u8,
+    sky_light: u8,
+    sprite_slot: u16,
+    wind_cfg: WindOptions,
+    env: TickEnv,
+    mut rng: JavaRandom,
+) -> bool {
+    let cap: u64 = if max_amount <= 0i32 {
+        0u64
+    } else if max_amount.to_u64() > MAX_PARTICLES {
+        MAX_PARTICLES
+    } else {
+        max_amount.to_u64()
+    }
+    if pool.count >= cap {
+        return false
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return false
+    }
+    let yd0: f64 = if kind == .Streak {
+        -0.1f64
+    } else if data.spawn_pos == .Sky {
+        (-data.gravity).to_f64()
+    } else {
+        data.bounciness.to_f64()
+    }
+    let (wx, wz): (f32, f32) = get_wind(
+        wind_cfg.strength, wind_cfg.gust_frequency, wind_cfg.modulation_speed,
+        wind_cfg.y_level_adjustment, env.game_time, x, y, z,
+    )
+    let wm: f32 = wind_multiplier(env.is_thundering, data.wind_strength, data.storm_wind_strength)
+    let (xd0, zd0): (f64, f64) = apply_spawn_wind(0.0f64, 0.0f64, wx, wz, wm)
+
+    let dx: f64 = x - env.cam_x
+    let dy: f64 = y - env.cam_y
+    let dz: f64 = z - env.cam_z
+    let dist: f32 = std.f64.sqrt(dx * dx + dy * dy + dz * dz).to_f32()
+    let qsize: f32 = if data.distance_scaling != 0.0f32 {
+        compute_distance_size(data.size, dist, data.distance_scaling, env.fov_deg)
+    } else {
+        data.size
+    }
+    let rot_var: f32 = if kind == .BlockModel {
+        data.rotation_amount
+    } else {
+        data.rotation_amount * ((rng.next_float() - 0.5f32) * 2.0f32)
+    }
+    let roll0: f32 = if data.rotation_type == .Horizontal && kind == .Custom {
+        HALF_PI_F32 * rng.next_int(4i32).to_f32()
+    } else {
+        0.0f32
+    }
+    let alpha0: f32 = if kind == .Streak { data.opacity } else { 0.0f32 }
+
+    let p: WeatherParticle = WeatherParticle {
+        alive: true
+        kind: kind
+        def_idx: def_idx
+        sprite_slot: sprite_slot
+        xo: x, yo: y, zo: z
+        x: x, y: y, z: z
+        xd: xd0, yd: yd0, zd: zd0
+        obx: floor_i32(x), oby: floor_i32(y), obz: floor_i32(z)
+        age: 0i32
+        lifetime: data.lifetime
+        gravity: data.gravity
+        wind_strength: data.wind_strength
+        storm_wind_strength: data.storm_wind_strength
+        bounciness: data.bounciness
+        base_size: data.size
+        o_quad_size: qsize
+        quad_size: qsize
+        distance_scaling: data.distance_scaling
+        opacity: data.opacity
+        alpha: alpha0
+        r: r, g: g, b: b
+        o_roll: roll0, roll: roll0
+        rot_variation: rot_var
+        has_rotation: data.rotation_amount != 0.0f32
+        animate_sprites: data.animate_sprites
+        speed: 0.0f32
+        distance: dist
+        base_temp: base_temp
+        o_col_prog: 1.0f32
+        col_prog: 1.0f32
+        do_col_anim: false
+        on_ground: false
+        edge_bounces: 0u8
+        precip_mask: data.precipitation_mask
+        block_light: block_light
+        sky_light: sky_light
+        weather: data.weather
+        spawn_pos: data.spawn_pos
+        fade_type: data.fade_type
+        tint_type: data.tint_type
+        rotation_type: data.rotation_type
+        render_type: data.render_type
+        streak_dir: streak_dir
+        block_hash: data.block_hash
+    }
+    pool.slots[pool.count] = p
+    pool.count += 1u64
+    pool.total_spawned += 1u64
+    if kind == .Streak { pool.spawned_streaks += 1u64 }
+    if kind == .BlockModel { pool.spawned_blocks += 1u64 }
+    true
+}
+
+/// Applies upstream `CustomParticle.onCollision` bounce or starts `do_col_anim`.
+@budget(max_heap_allocs: 0)
+pub fn apply_particle_collision(
+    mut p: WeatherParticle,
+    hit_is_ignored: bool,
+    hit_is_fluid_source: bool,
+    nx: f32, ny: f32, nz: f32,
+) {
+    if hit_is_ignored {
+        return
+    }
+    if !hit_is_fluid_source && p.bounciness != 0.0f32 {
+        let bounce: f32 = p.bounciness * p.speed * 6.0f32
+        if ny == 0.0f32 {
+            if p.edge_bounces >= MAX_EDGE_BOUNCES {
+                p.do_col_anim = true
+            } else {
+                p.edge_bounces += 1u8
+            }
+            p.yd += (0.5f32 * bounce).to_f64()
+        }
+        p.xd += (nx * bounce).to_f64()
+        p.yd += (ny * bounce).to_f64()
+        p.zd += (nz * bounce).to_f64()
+    } else {
+        p.do_col_anim = true
+    }
+}
+
+/// Advances one tick of `CustomParticle` / `StreakParticle` collision animation.
+/// Returns `false` when the particle should be removed.
+@budget(max_heap_allocs: 0)
+pub fn step_collision_anim(mut p: WeatherParticle) -> bool {
+    if p.kind == .Streak {
+        p.gravity = 0.0f32
+        p.yd = 0.0f64
+        p.o_col_prog = p.col_prog
+        let next: f32 = p.col_prog - 0.1f32
+        if next <= 0.0f32 {
+            return false
+        }
+        p.col_prog = next
+        return true
+    }
+    let dt_dist: f32 = p.speed
+    p.o_col_prog = p.col_prog
+    p.col_prog -= dt_dist
+    if p.rotation_type != .RelativeVelocity {
+        let nq: f32 = p.quad_size - dt_dist
+        p.quad_size = if nq > 0.0f32 { nq } else { 0.0f32 }
+    }
+    p.col_prog > 0.0f32
+}
+
+/// Ticks all active particles against the live `marrow.WorldRead` / `marrow.Data` world.
+pub fn ParticlePool.tick_live(
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    defs: [ParticleData],
+    kh: KnownHashes,
+    env: TickEnv,
+    mut bc: BlockStateCache,
+    mut biomes: BiomeCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    pool.pending_reg_count = 0u64
+    let i: u64 = 0u64
+    while i < pool.count {
+        let p: WeatherParticle = pool.slots[i]
+        let keep: bool = true
+
+        // 1. Vanilla `Particle.tick()`
+        p.xo = p.x
+        p.yo = p.y
+        p.zo = p.z
+        p.o_quad_size = p.quad_size
+        p.o_col_prog = p.col_prog
+        p.o_roll = p.roll
+        let prev_age: i32 = p.age
+        p.age = prev_age + 1i32
+        if prev_age >= p.lifetime {
+            keep = false
+        } else {
+            p.yd -= VANILLA_PARTICLE_GRAVITY_SCALE * p.gravity.to_f64()
+            if p.kind == .Streak {
+                // StreakParticle has `hasPhysics = true`, 0.01x0.01 hitbox: stop on floor below.
+                let ny: f64 = p.y + p.yd
+                if p.yd < 0.0f64 {
+                    let dist_down: f32 = (-p.yd).to_f32() + 0.01f32
+                    let orig: marrow.Vec3d = marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+                    let down: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }
+                    if marrow.WorldRead.raycast_shapes(env.dim, orig, down, dist_down, marrow.RAYCAST_COLLISION) is .Some(hit) {
+                        p.y = hit.hit_pos.y + 0.005f64
+                        p.yd = 0.0f64
+                        p.on_ground = true
+                    } else {
+                        p.y = ny
+                        p.on_ground = false
+                    }
+                } else {
+                    p.y = ny
+                    p.on_ground = false
+                }
+                p.x += p.xd
+                p.z += p.zd
+            } else {
+                p.x += p.xd
+                p.y += p.yd
+                p.z += p.zd
+            }
+            p.xd *= VANILLA_PARTICLE_FRICTION
+            p.yd *= VANILLA_PARTICLE_FRICTION
+            p.zd *= VANILLA_PARTICLE_FRICTION
+            if p.on_ground {
+                p.xd *= VANILLA_PARTICLE_GROUND_DAMP
+                p.zd *= VANILLA_PARTICLE_GROUND_DAMP
+            }
+        }
+
+        // 2. `WeatherParticle.tick()` collision anim
+        if keep && p.do_col_anim {
+            keep = step_collision_anim(mut p)
+        }
+
+        // 3. Distance cull
+        let off_x: f64 = p.x - env.cam_x
+        let off_y: f64 = p.y - env.cam_y
+        let off_z: f64 = p.z - env.cam_z
+        let rdist: f32 = spawn_pos_render_distance(p.spawn_pos, cfg.perf.particle_distance, cfg.perf.surface_range).to_f32()
+        if keep {
+            let d: f64 = std.f64.sqrt(off_x * off_x + off_y * off_y + off_z * off_z)
+            if !std.f64.is_finite(d) || d > (rdist.to_f64() + 0.5f64) {
+                keep = false
+            } else {
+                p.distance = d.to_f32()
+            }
+        }
+
+        // 4. `onPositionUpdate` (and refresh cached world light when entering a new block)
+        let bx: i32 = floor_i32(p.x)
+        let by: i32 = floor_i32(p.y)
+        let bz: i32 = floor_i32(p.z)
+        if keep && (bx != p.obx || by != p.oby || bz != p.obz) {
+            let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(env.dim, bx, by, bz)
+            p.block_light = bl
+            p.sky_light = sl
+            if p.kind != .Streak {
+                let climate_changed: bool = false
+                if !cfg.compat.cross_biome_border {
+                    let bs: BiomeSample = biomes.sample(env.dim, bx, by, bz, by)
+                    if bs.base_temp != p.base_temp && !precip_mask_has(p.precip_mask, bs.precipitation) {
+                        climate_changed = true
+                    }
+                }
+                if climate_changed {
+                    p.do_col_anim = true
+                } else {
+                    let sid: u32 = marrow.WorldRead.get_block(env.dim, bx, by, bz)
+                    if sid != 0u32 && sid != marrow.BLOCK_UNLOADED {
+                        let be: BlockCacheEntry = bc.get(sid, cfg.compat.weather_ignore_blocks)
+                        let ignored: bool = (be.flags & BC_IGNORED) != 0u16
+                        let in_fluid: bool = (be.flags & BC_HAS_FLUID) != 0u16
+                        if (!ignored || in_fluid) && (be.flags & BC_FULL_COLLISION) != 0u16 {
+                            keep = false
+                        }
+                    }
+                }
+            }
+            p.obx = bx
+            p.oby = by
+            p.obz = bz
+        }
+
+        // 5. Speed, fading, distance scaling, roll, sprite animation, fog re-tint, wind, collisions
+        if keep {
+            p.speed = std.f64.sqrt(p.xd * p.xd + p.yd * p.yd + p.zd * p.zd).to_f32()
+            if p.kind == .Streak {
+                p.alpha = math.clamp_f32(p.alpha * p.col_prog, 0.0f32, 1.0f32)
+            } else {
+                p.alpha = compute_fade_alpha(
+                    p.fade_type, p.rotation_type, p.weather,
+                    p.age, p.lifetime, p.opacity, p.distance, rdist,
+                    off_x.to_f32(), off_y.to_f32(), off_z.to_f32(),
+                    env.rain, env.thunder,
+                )
+            }
+            if p.distance_scaling != 0.0f32 && !p.do_col_anim {
+                p.quad_size = compute_distance_size(p.base_size, p.distance, p.distance_scaling, env.fov_deg)
+            }
+            if p.has_rotation {
+                p.roll += p.rot_variation * p.speed
+            }
+            if p.animate_sprites && p.def_idx.to_u64() < defs.len() {
+                let n: u64 = defs[p.def_idx.to_u64()].sprite_slots.len()
+                if n > 1u64 {
+                    let a_idx: u64 = if p.age > 0i32 { (p.age - 1i32).to_u64() } else { 0u64 }
+                    // Matches upstream `(age - 1) % (size - 1)` when `n > 1`.
+                    let si: u64 = a_idx % (n - 1u64)
+                    p.sprite_slot = defs[p.def_idx.to_u64()].sprite_slots[si]
+                }
+            }
+            if p.tint_type == .Fog && env.rain > 0.0f32 && env.rain < 1.0f32 {
+                let (fr, fg, fb): (f32, f32, f32) = compute_tint_rgb(
+                    .Fog, 0u32, 0u32, 0u32, 0.0f32, env.rain, false, false, 1.0f32,
+                )
+                p.r = fr
+                p.g = fg
+                p.b = fb
+            }
+            let wm: f32 = wind_multiplier(env.is_thundering, p.wind_strength, p.storm_wind_strength)
+            if wm != 0.0f32 {
+                let (wx, wz): (f32, f32) = get_wind(
+                    cfg.wind.strength, cfg.wind.gust_frequency, cfg.wind.modulation_speed,
+                    cfg.wind.y_level_adjustment, env.game_time, p.x, p.y, p.z,
+                )
+                let (nxd, nzd): (f64, f64) = apply_wind_step(p.xd, p.zd, wx, wz, wm)
+                p.xd = nxd
+                p.zd = nzd
+            }
+
+            if p.kind == .Streak {
+                if p.on_ground { p.do_col_anim = true }
+                let (ox, oy, oz): (i32, i32, i32) = face_step(face_opposite(p.streak_dir))
+                let orig: marrow.Vec3d = marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+                let bdir: marrow.Vec3d = marrow.Vec3d { x: ox.to_f64(), y: oy.to_f64(), z: oz.to_f64() }
+                let hit_opt: Option<marrow.BlockHit> = marrow.WorldRead.raycast_shapes(
+                    env.dim, orig, bdir, 0.06f32, marrow.RAYCAST_COLLISION | marrow.RAYCAST_HIT_FLUIDS,
+                )
+                match hit_opt {
+                    .None => {
+                        if !p.do_col_anim {
+                            pool.queue_registered(kh.part_dripping_water, p.x, p.y - 0.05f64, p.z, 0.0f64, 0.0f64, 0.0f64)
+                            p.do_col_anim = true
+                        }
+                    },
+                    .Some(hit) => {
+                        let behind: BlockCacheEntry = bc.get(hit.block_id, cfg.compat.weather_ignore_blocks)
+                        let cur_sid: u32 = marrow.WorldRead.get_block(env.dim, bx, by, bz)
+                        let cur_fluid: bool = if cur_sid != 0u32 && cur_sid != marrow.BLOCK_UNLOADED {
+                            (bc.get(cur_sid, cfg.compat.weather_ignore_blocks).flags & BC_HAS_FLUID) != 0u16
+                        } else {
+                            false
+                        }
+                        let allowed: bool = if p.def_idx.to_u64() < defs.len() {
+                            defs[p.def_idx.to_u64()].block_list.contains_live(behind.block_hash)
+                        } else {
+                            false
+                        }
+                        if !allowed || cur_fluid {
+                            p.do_col_anim = true
+                        }
+                    },
+                }
+                if (p.age % 10i32) == 0i32 {
+                    if rng.next_bool() {
+                        p.gravity = rng.next_float() / 10.0f32
+                    } else {
+                        p.gravity = 0.0f32
+                    }
+                }
+            } else if !p.do_col_anim {
+                let dlen: f64 = std.f64.sqrt(p.xd * p.xd + p.yd * p.yd + p.zd * p.zd)
+                if dlen > 0.0001f64 {
+                    let ray_len: f32 = p.quad_size + dlen.to_f32()
+                    let orig: marrow.Vec3d = marrow.Vec3d { x: p.x, y: p.y, z: p.z }
+                    let rdir: marrow.Vec3d = marrow.Vec3d { x: p.xd / dlen, y: p.yd / dlen, z: p.zd / dlen }
+                    if marrow.WorldRead.raycast_shapes(
+                        env.dim, orig, rdir, ray_len, marrow.RAYCAST_COLLISION | marrow.RAYCAST_HIT_FLUIDS,
+                    ) is .Some(hit) {
+                        let he: BlockCacheEntry = bc.get(hit.block_id, cfg.compat.weather_ignore_blocks)
+                        let (nx, ny, nz): (f32, f32, f32) = prim_face_normal(hit.face)
+                        apply_particle_collision(
+                            mut p,
+                            (he.flags & BC_IGNORED) != 0u16,
+                            (he.flags & BC_FLUID_SOURCE) != 0u16,
+                            nx, ny, nz,
+                        )
+                    }
+                }
+            }
+        }
+
+        if keep {
+            pool.slots[i] = p
+            i += 1u64
+        } else {
+            pool.count -= 1u64
+            if i < pool.count {
+                pool.slots[i] = pool.slots[pool.count]
+            }
+            pool.slots[pool.count].alive = false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lighting, quaternion/basis math, and zero-alloc `Gpu.vfx_draw` packing
+// ---------------------------------------------------------------------------
+
+/// Computes a smooth sky-light factor from `WorldInfo` (`day_time`, `rain`, `thunder`).
+@budget(max_heap_allocs: 0)
+pub fn compute_sky_factor(dim: i32, day_time: i64, rain: f32, thunder: f32) -> f32 {
+    if dim != 0i32 {
+        return 1.0f32
+    }
+    let tod: i64 = ((day_time % 24000i64) + 24000i64) % 24000i64
+    // Vanilla celestial angle: 6000 = noon (1.0), 18000 = midnight (0.2).
+    let frac: f64 = (tod.to_f64() / 24000.0f64) - 0.25f64
+    let angle: f64 = frac * 6.283185307179586f64
+    let sun: f32 = math.clamp_f32(std.f64.cos(angle).to_f32() * 2.0f32 + 0.5f32, 0.0f32, 1.0f32)
+    let rain_dim: f32 = 1.0f32 - math.clamp_f32(rain, 0.0f32, 1.0f32) * 0.3125f32
+    let thun_dim: f32 = 1.0f32 - math.clamp_f32(thunder, 0.0f32, 1.0f32) * 0.3125f32
+    math.clamp_f32(0.2f32 + 0.8f32 * sun * rain_dim * thun_dim, 0.18f32, 1.0f32)
+}
+
+/// Evaluates an RGB world-light multiplier `(r, g, b)` using vanilla's `f / (4 - 3*f)` curve.
+@budget(max_heap_allocs: 0)
+pub fn compute_world_light_rgb(env: LightEnv, block_light: u8, sky_light: u8) -> (f32, f32, f32) {
+    let bf: f32 = math.clamp_f32(block_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let sf: f32 = math.clamp_f32(sky_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let ambient: f32 = if env.dim == -1i32 { 0.18f32 } else if env.dim == 1i32 { 0.25f32 } else { 0.08f32 }
+    let bc: f32 = bf / (4.0f32 - 3.0f32 * bf)
+    let sc: f32 = (sf / (4.0f32 - 3.0f32 * sf)) * env.sky_factor
+    let br: f32 = bc
+    let bg: f32 = bc * 0.92f32
+    let bb: f32 = bc * 0.78f32
+    (
+        math.clamp_f32(ambient + (1.0f32 - ambient) * (if br > sc { br } else { sc }), 0.0f32, 1.0f32),
+        math.clamp_f32(ambient + (1.0f32 - ambient) * (if bg > sc { bg } else { sc }), 0.0f32, 1.0f32),
+        math.clamp_f32(ambient + (1.0f32 - ambient) * (if bb > sc { bb } else { sc }), 0.0f32, 1.0f32),
+    )
+}
+
+/// Computes Minecraft camera `(right, up)` unit vectors from `(yaw_deg, pitch_deg)`.
+@budget(max_heap_allocs: 0)
+pub fn camera_billboard_basis(yaw_deg: f32, pitch_deg: f32) -> (math.V3, math.V3) {
+    let yaw: f64 = yaw_deg.to_f64() * DEG_TO_RAD_F64
+    let pitch: f64 = pitch_deg.to_f64() * DEG_TO_RAD_F64
+    let sy: f64 = std.f64.sin(yaw)
+    let cy: f64 = std.f64.cos(yaw)
+    let sp: f64 = std.f64.sin(pitch)
+    let cp: f64 = std.f64.cos(pitch)
+    (
+        math.v3((-cy).to_f32(), 0.0f32, (-sy).to_f32()),
+        math.v3((-sy * sp).to_f32(), cp.to_f32(), (cy * sp).to_f32()),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rotate_axis(v: math.V3, ax: math.V3, angle: f32) -> math.V3 {
+    let cs: f32 = std.f64.cos(angle.to_f64()).to_f32()
+    let sn: f32 = std.f64.sin(angle.to_f64()).to_f32()
+    let dot: f32 = ax.x * v.x + ax.y * v.y + ax.z * v.z
+    let cx: f32 = ax.y * v.z - ax.z * v.y
+    let cy: f32 = ax.z * v.x - ax.x * v.z
+    let cz: f32 = ax.x * v.y - ax.y * v.x
+    let k: f32 = dot * (1.0f32 - cs)
+    math.v3(v.x * cs + cx * sn + ax.x * k, v.y * cs + cy * sn + ax.y * k, v.z * cs + cz * sn + ax.z * k)
+}
+
+/// Computes unit `(right, up)` quad basis aligned to `vel` and turned to face the camera
+/// at `-offset` (exact match for upstream `CustomParticle.renderVelocityQuad`, safe when `vel` is vertical or zero).
+@budget(max_heap_allocs: 0)
+pub fn velocity_quad_basis(vel: math.V3, offset: math.V3) -> (math.V3, math.V3) {
+    let vlen2: f32 = vel.x * vel.x + vel.y * vel.y + vel.z * vel.z
+    let dir: math.V3 = if std.f32.is_finite(vlen2) && vlen2 > 1.0e-20f32 {
+        let inv: f32 = (1.0f64 / std.f64.sqrt(vlen2.to_f64())).to_f32()
+        math.v3(vel.x * inv, vel.y * inv, vel.z * inv)
+    } else {
+        math.v3(0.0f32, -1.0f32, 0.0f32)
+    }
+    let dy_c: f64 = math.clamp_f32(dir.y, -1.0f32, 1.0f32).to_f64()
+    let angle: f32 = std.f64.acos(dy_c).to_f32()
+    let ax_raw: math.V3 = math.v3(-vel.z, 0.0f32, vel.x)
+    let alen2: f32 = ax_raw.x * ax_raw.x + ax_raw.z * ax_raw.z
+    let axis: math.V3 = if std.f32.is_finite(alen2) && alen2 > 1.0e-20f32 {
+        let inv: f32 = (1.0f64 / std.f64.sqrt(alen2.to_f64())).to_f32()
+        math.v3(ax_raw.x * inv, 0.0f32, ax_raw.z * inv)
+    } else {
+        math.v3(1.0f32, 0.0f32, 0.0f32)
+    }
+    let to: math.V3 = rotate_axis(offset, axis, angle)
+    let yaw: f32 = std.f64.atan2(to.x.to_f64(), to.z.to_f64()).to_f32() + PI_F32
+    let cy: f32 = std.f64.cos(yaw.to_f64()).to_f32()
+    let sy: f32 = std.f64.sin(yaw.to_f64()).to_f32()
+    let local_r: math.V3 = math.v3(cy, 0.0f32, -sy)
+    let right: math.V3 = rotate_axis(local_r, axis, -angle)
+    let up: math.V3 = rotate_axis(math.v3(0.0f32, 1.0f32, 0.0f32), axis, -angle)
+    (right, up)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn apply_roll(r: math.V3, u: math.V3, roll: f32) -> (math.V3, math.V3) {
+    if roll == 0.0f32 {
+        return (r, u)
+    }
+    let cs: f32 = std.f64.cos(roll.to_f64()).to_f32()
+    let sn: f32 = std.f64.sin(roll.to_f64()).to_f32()
+    (
+        math.v3_add(math.v3_scale(r, cs), math.v3_scale(u, sn)),
+        math.v3_sub(math.v3_scale(u, cs), math.v3_scale(r, sn)),
+    )
+}
+
+@budget(max_heap_allocs: 0)
+priv fn flip_if_backface(r: math.V3, u: math.V3, offset: math.V3) -> math.V3 {
+    // Normal = r x u; flip r if normal points away from camera (dot(normal, offset) > 0).
+    let nx: f32 = r.y * u.z - r.z * u.y
+    let ny: f32 = r.z * u.x - r.x * u.z
+    let nz: f32 = r.x * u.y - r.y * u.x
+    if nx * offset.x + ny * offset.y + nz * offset.z > 0.0f32 {
+        math.v3(-r.x, -r.y, -r.z)
+    } else {
+        r
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn to_u8_unorm(v: f32) -> u8 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { 0u8 }
+    else if v >= 1.0f32 { 255u8 }
+    else { std.f32.floor(v * 255.0f32 + 0.5f32).to_u8() }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn put_f32_le(mut dst: [u8], off: u64, v: f32) {
+    let bits: u32 = v.to_bits()
+    dst[off] = (bits & 0xFFu32).to_u8()
+    dst[off + 1u64] = ((bits >> 8u32) & 0xFFu32).to_u8()
+    dst[off + 2u64] = ((bits >> 16u32) & 0xFFu32).to_u8()
+    dst[off + 3u64] = ((bits >> 24u32) & 0xFFu32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn write_vfx_vert(
+    mut dst: [u8], off: u64,
+    x: f32, y: f32, z: f32,
+    u: f32, v: f32,
+    r: u8, g: u8, b: u8, a: u8,
+) {
+    put_f32_le(mut dst, off, x)
+    put_f32_le(mut dst, off + 4u64, y)
+    put_f32_le(mut dst, off + 8u64, z)
+    put_f32_le(mut dst, off + 12u64, u)
+    put_f32_le(mut dst, off + 16u64, v)
+    dst[off + 20u64] = r
+    dst[off + 21u64] = g
+    dst[off + 22u64] = b
+    dst[off + 23u64] = a
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_quad(
+    mut dst: [u8], qi: u64,
+    cx: f32, cy: f32, cz: f32,
+    rx: math.V3, ux: math.V3,
+    uv: SpriteUv,
+    cr: u8, cg: u8, cb: u8, ca: u8,
+) {
+    let vo: u64 = qi * VFX_QUAD_BYTES
+    write_vfx_vert(mut dst, vo, cx - rx.x - ux.x, cy - rx.y - ux.y, cz - rx.z - ux.z, uv.u0, uv.v1, cr, cg, cb, ca)
+    write_vfx_vert(mut dst, vo + 24u64, cx + rx.x - ux.x, cy + rx.y - ux.y, cz + rx.z - ux.z, uv.u1, uv.v1, cr, cg, cb, ca)
+    write_vfx_vert(mut dst, vo + 48u64, cx + rx.x + ux.x, cy + rx.y + ux.y, cz + rx.z + ux.z, uv.u1, uv.v0, cr, cg, cb, ca)
+    write_vfx_vert(mut dst, vo + 72u64, cx - rx.x + ux.x, cy - rx.y + ux.y, cz - rx.z + ux.z, uv.u0, uv.v0, cr, cg, cb, ca)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn quat_from_yaw_roll_x(yaw_rad: f32, roll_x_rad: f32) -> [f32; 4] {
+    let hy: f64 = yaw_rad.to_f64() * 0.5f64
+    let hx: f64 = roll_x_rad.to_f64() * 0.5f64
+    let cy: f32 = std.f64.cos(hy).to_f32()
+    let sy: f32 = std.f64.sin(hy).to_f32()
+    let cx: f32 = std.f64.cos(hx).to_f32()
+    let sx: f32 = std.f64.sin(hx).to_f32()
+    // qY * qX
+    [cy * sx, sy * cx, -sy * sx, cy * cx]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rot_yx(v: math.V3, yaw: f32, roll_x: f32) -> math.V3 {
+    let cx: f32 = std.f64.cos(roll_x.to_f64()).to_f32()
+    let sx: f32 = std.f64.sin(roll_x.to_f64()).to_f32()
+    let y1: f32 = v.y * cx - v.z * sx
+    let z1: f32 = v.y * sx + v.z * cx
+    let cy: f32 = std.f64.cos(yaw.to_f64()).to_f32()
+    let sy: f32 = std.f64.sin(yaw.to_f64()).to_f32()
+    math.v3(v.x * cy + z1 * sy, y1, -v.x * sy + z1 * cy)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sort_back_to_front(mut order: [SortEntry], n: u64) {
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let key: SortEntry = order[i]
+            let j: u64 = i
+            while j >= gap && order[j - gap].dist_sq < key.dist_sq {
+                order[j] = order[j - gap]
+                j -= gap
+            }
+            order[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Packs all visible active particles into `pool.verts` (camera-relative, back-to-front
+/// sorted, zero heap allocations) and stages non-`dead_bush` `BlockModel` items into
+/// `pool.world_items`. Returns the number of emitted VFX quads.
+@budget(max_heap_allocs: 0)
+pub fn ParticlePool.build_vfx_batch(
+    mut pool: ParticlePool,
+    atlas: SpriteAtlas,
+    kh: KnownHashes,
+    cam: marrow.CameraPose,
+    cam_vx: f64,
+    cam_vy: f64,
+    cam_vz: f64,
+    light_env: LightEnv,
+    max_render_dist: f32,
+) -> u64 {
+    pool.world_item_count = 0u64
+    if pool.count == 0u64 || atlas.uvs.len() == 0u64 {
+        return 0u64
+    }
+    if !std.f64.is_finite(cam.x) || !std.f64.is_finite(cam.y) || !std.f64.is_finite(cam.z) {
+        return 0u64
+    }
+    let pt_f32: f32 = if std.f32.is_finite(cam.partial_tick) {
+        math.clamp_f32(cam.partial_tick, 0.0f32, 1.0f32)
+    } else {
+        0.0f32
+    }
+    let pt: f64 = pt_f32.to_f64()
+    let yaw: f32 = if std.f32.is_finite(cam.yaw) { cam.yaw } else { 0.0f32 }
+    let pitch: f32 = if std.f32.is_finite(cam.pitch) { cam.pitch } else { 0.0f32 }
+    let (cam_right, cam_up): (math.V3, math.V3) = camera_billboard_basis(yaw, pitch)
+    let max_d2: f64 = (max_render_dist.to_f64() + 4.0f64) * (max_render_dist.to_f64() + 4.0f64)
+
+    let vis: u64 = 0u64
+    let i: u64 = 0u64
+    while i < pool.count {
+        let p: WeatherParticle = pool.slots[i]
+        let s: f32 = p.o_quad_size + (p.quad_size - p.o_quad_size) * pt_f32
+        let visible_alpha: bool = p.kind == .BlockModel || p.alpha > 0.003f32
+        if p.alive && visible_alpha && s > 0.001f32 {
+            let ix: f64 = p.xo + (p.x - p.xo) * pt - cam.x
+            let iy: f64 = p.yo + (p.y - p.yo) * pt - cam.y
+            let iz: f64 = p.zo + (p.z - p.zo) * pt - cam.z
+            let d2: f64 = ix * ix + iy * iy + iz * iz
+            if std.f64.is_finite(d2) && d2 <= max_d2 {
+                pool.order[vis] = SortEntry { idx: i.to_u32(), dist_sq: d2.to_f32() }
+                vis += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if vis == 0u64 {
+        return 0u64
+    }
+    if vis > 1u64 {
+        sort_back_to_front(mut pool.order, vis)
+    }
+
+    let out_q: u64 = 0u64
+    let vi: u64 = 0u64
+    while vi < vis {
+        let p: WeatherParticle = pool.slots[pool.order[vi].idx.to_u64()]
+        let wx: f64 = p.xo + (p.x - p.xo) * pt
+        let wy: f64 = p.yo + (p.y - p.yo) * pt
+        let wz: f64 = p.zo + (p.z - p.zo) * pt
+        let cx: f32 = (wx - cam.x).to_f32()
+        let cy: f32 = (wy - cam.y).to_f32()
+        let cz: f32 = (wz - cam.z).to_f32()
+        let s: f32 = p.o_quad_size + (p.quad_size - p.o_quad_size) * pt_f32
+        let roll: f32 = p.o_roll + (p.roll - p.o_roll) * pt_f32
+        let (lr, lg, lb): (f32, f32, f32) = compute_world_light_rgb(light_env, p.block_light, p.sky_light)
+
+        if p.kind == .BlockModel {
+            let byaw: f32 = std.f64.atan2(-p.xd, p.zd).to_f32()
+            if p.block_hash == kh.blk_dead_bush && atlas.dead_bush_slot != NO_SPRITE_SLOT {
+                if out_q + 2u64 <= MAX_RENDER_QUADS {
+                    let uv: SpriteUv = atlas.uv_of(atlas.dead_bush_slot)
+                    let hs: f32 = s * 0.5f32
+                    let d: f32 = 0.70710678f32 * hs
+                    let r1: math.V3 = rot_yx(math.v3(d, 0.0f32, d), byaw, roll)
+                    let r2: math.V3 = rot_yx(math.v3(d, 0.0f32, -d), byaw, roll)
+                    let u1: math.V3 = rot_yx(math.v3(0.0f32, hs, 0.0f32), byaw, roll)
+                    let cr: u8 = to_u8_unorm(lr)
+                    let cg: u8 = to_u8_unorm(lg)
+                    let cb: u8 = to_u8_unorm(lb)
+                    emit_quad(mut pool.verts, out_q, cx, cy, cz, r1, u1, uv, cr, cg, cb, 255u8)
+                    emit_quad(mut pool.verts, out_q + 1u64, cx, cy, cz, r2, u1, uv, cr, cg, cb, 255u8)
+                    out_q += 2u64
+                }
+            } else if p.block_hash != 0u64 && pool.world_item_count < MAX_WORLD_ITEM_SHRUBS {
+                // Arbitrary BlockState model rendering awaits GAP-PR-03; BlockItems render via world_item_draw.
+                pool.world_items[pool.world_item_count] = marrow.WorldItemInstance {
+                    item_hash: p.block_hash
+                    meta_id: 0u32
+                    display_ctx: marrow.ITEM_DISPLAY_NONE
+                    space: marrow.WORLD_ITEM_SPACE_WORLD
+                    block_light: p.block_light
+                    sky_light: p.sky_light
+                    pos: [wx, wy, wz]
+                    quat: quat_from_yaw_roll_x(byaw, roll)
+                    scale: [s, s, s]
+                    flags: marrow.WORLD_ITEM_FLAG_AUTO_LIGHT
+                    pad: 0u16
+                }
+                pool.world_item_count += 1u64
+            }
+            vi += 1u64
+            continue
+        }
+
+        if out_q >= MAX_RENDER_QUADS {
+            break
+        }
+        let uv: SpriteUv = atlas.uv_of(p.sprite_slot)
+        let cr: u8 = to_u8_unorm(p.r * lr)
+        let cg: u8 = to_u8_unorm(p.g * lg)
+        let cb: u8 = to_u8_unorm(p.b * lb)
+        let ca: u8 = to_u8_unorm(p.alpha)
+        let off: math.V3 = math.v3(cx, cy, cz)
+        let draw_y: f32 = cy
+        let (br, bu): (math.V3, math.V3) = if p.kind == .Streak {
+            draw_y = cy + s
+            let ang: f32 = face_2d_data_value(p.streak_dir).to_f32() * HALF_PI_F32
+            let cs: f32 = std.f64.cos(ang.to_f64()).to_f32()
+            let sn: f32 = std.f64.sin(ang.to_f64()).to_f32()
+            let r0: math.V3 = math.v3(cs, 0.0f32, -sn)
+            let u0: math.V3 = math.v3(0.0f32, 1.0f32, 0.0f32)
+            (math.v3_scale(flip_if_backface(r0, u0, off), s), math.v3_scale(u0, s))
+        } else {
+            match p.rotation_type {
+                .CopyCamera => {
+                    let (rr, uu): (math.V3, math.V3) = apply_roll(cam_right, cam_up, roll)
+                    (math.v3_scale(rr, s), math.v3_scale(uu, s))
+                },
+                .RelativeVelocity => {
+                    let dv: math.V3 = math.v3((p.xd - cam_vx).to_f32(), (p.yd - cam_vy).to_f32(), (p.zd - cam_vz).to_f32())
+                    let (rr, uu): (math.V3, math.V3) = velocity_quad_basis(dv, off)
+                    (math.v3_scale(rr, s), math.v3_scale(uu, s))
+                },
+                .WorldVelocity => {
+                    let dv: math.V3 = math.v3(p.xd.to_f32(), p.yd.to_f32(), p.zd.to_f32())
+                    let (rr, uu): (math.V3, math.V3) = velocity_quad_basis(dv, off)
+                    (math.v3_scale(rr, s), math.v3_scale(uu, s))
+                },
+                .Vertical => {
+                    let vyaw: f32 = std.f64.atan2(cx.to_f64(), cz.to_f64()).to_f32()
+                    let cs: f32 = std.f64.cos(vyaw.to_f64()).to_f32()
+                    let sn: f32 = std.f64.sin(vyaw.to_f64()).to_f32()
+                    let (rr, uu): (math.V3, math.V3) = apply_roll(math.v3(cs, 0.0f32, -sn), math.v3(0.0f32, 1.0f32, 0.0f32), roll)
+                    (math.v3_scale(flip_if_backface(rr, uu, off), s), math.v3_scale(uu, s))
+                },
+                .Horizontal => {
+                    let (rr, uu): (math.V3, math.V3) = apply_roll(math.v3(1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, -1.0f32), roll)
+                    (math.v3_scale(flip_if_backface(rr, uu, off), s), math.v3_scale(uu, s))
+                },
+            }
+        }
+        emit_quad(mut pool.verts, out_q, cx, draw_y, cz, br, bu, uv, cr, cg, cb, ca)
+        out_q += 1u64
+        vi += 1u64
+    }
+    out_q
+}
+
+/// Submits `quads` previously packed into `pool.verts` in `<= VFX_CHUNK_QUADS`
+/// `Gpu.vfx_draw` calls (and any staged `world_items` via `Gpu.world_item_draw`).
+pub fn ParticlePool.submit_vfx_batches(pool: ParticlePool, tex_id: u32, quads: u64) -> u64 needs { marrow.Gpu } {
+    if pool.world_item_count > 0u64 {
+        let wi: [marrow.WorldItemInstance] = pool.world_items.view_of()
+        let _nw: u32 = marrow.Gpu.world_item_draw(wi[0u64..pool.world_item_count])
+    }
+    if tex_id == 0u32 || quads == 0u64 {
+        return 0u64
+    }
+    let v_all: [u8] = pool.verts.view_of()
+    let i_all: [u32] = pool.chunk_indices.view_of()
+    let sent: u64 = 0u64
+    let off: u64 = 0u64
+    while off < quads {
+        let rem: u64 = quads - off
+        let take: u64 = if rem > VFX_CHUNK_QUADS { VFX_CHUNK_QUADS } else { rem }
+        let vs: u64 = off * VFX_QUAD_BYTES
+        let ve: u64 = (off + take) * VFX_QUAD_BYTES
+        if marrow.Gpu.vfx_draw(marrow.GPU_MAT_VFX_ALPHA, tex_id, v_all[vs..ve], i_all[0u64..(take * 6u64)]) {
+            sent += take
+        }
+        off += take
+    }
+    sent
+}

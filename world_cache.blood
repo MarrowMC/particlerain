@@ -1,0 +1,939 @@
+namespace particlerain
+
+// Bounded, direct-mapped client caches over `marrow.WorldRead` and `marrow.Data`:
+//   - `BlockStateCache`: `BlockFacts`, `block_hash`, `weatherIgnoreBlocks` flag,
+//     fluid flags/height, inline single-box AABB, and exact `VoxelShape.max/min`.
+//   - `AppearanceCache`: `WorldRead.block_appearance` top-face RGB (working-slice
+//     source for `TintType.MAP` until `GAP-PR-04` exposes `Block.defaultMapColor()`).
+//   - `BiomeCache`: `minecraft:worldgen/biome` IDs/hashes, `BiomeTint` (`water_rgb`),
+//     and isolated `vanilla_264_biome_climate` lookup (working-slice bridge until
+//     `GAP-VIS-06` `WorldRead.biome_climate_at` lands for modded biomes, `frozen`
+//     modifier, `TEMPERATURE_NOISE` snow-line, `sea_level`, and blended water tint).
+//   - `HeightCache`: 2048-slot `(x, z)` height cache cleared every 80 ticks
+//     (matching upstream `ParticleSpawner.heightCache`), with `query_default_height`
+//     isolated for a 1-line swap to `WorldRead.heightmap_y(MOTION_BLOCKING)` (`GAP-VIS-06`).
+
+/// Direct-mapped `BlockStateCache` slot count (power of two).
+pub const BLOCK_CACHE_SLOTS: u64 = 1024u64
+/// Direct-mapped `AppearanceCache` slot count (power of two).
+pub const APPEAR_CACHE_SLOTS: u64 = 512u64
+/// Direct-mapped `BiomeCache` tint slot count (power of two).
+pub const BIOME_CACHE_SLOTS: u64 = 256u64
+/// Direct-mapped `HeightCache` slot count (power of two).
+pub const HEIGHT_CACHE_SLOTS: u64 = 2048u64
+/// Maximum registry/tag listing bytes accepted from `marrow.Data`.
+pub const MAX_REGISTRY_BYTES: u64 = 1_048_576u64
+/// Maximum collision boxes inspected for one multi-box `BlockState`.
+priv const MAX_INLINE_BOXES: u64 = 16u64
+/// Default vanilla water tint (`0x3F76E4`).
+pub const DEFAULT_WATER_RGB: u32 = 0x003F_76E4u32
+
+/// `BlockCacheEntry.flags`: matches `compat.weather_ignore_blocks`.
+pub const BC_IGNORED: u16 = 1u16 << 0u16
+/// `BlockCacheEntry.flags`: contains any non-empty fluid.
+pub const BC_HAS_FLUID: u16 = 1u16 << 1u16
+/// `BlockCacheEntry.flags`: fluid is a source block (`BLOCK_FLUID_SOURCE`).
+pub const BC_FLUID_SOURCE: u16 = 1u16 << 2u16
+/// `BlockCacheEntry.flags`: collision shape is a full `[0,1]^3` cube.
+pub const BC_FULL_COLLISION: u16 = 1u16 << 3u16
+/// `BlockCacheEntry.flags`: `BLOCK_KNOWN` was set by the host.
+pub const BC_KNOWN: u16 = 1u16 << 4u16
+/// `BlockCacheEntry.flags`: block is water (`BLOCK_FLUID_WATER`).
+pub const BC_WATER: u16 = 1u16 << 5u16
+/// `BlockCacheEntry.flags`: block is lava (`BLOCK_FLUID_LAVA`).
+pub const BC_LAVA: u16 = 1u16 << 6u16
+
+/// Cached metadata and collision summary for one numeric `block_state_id`.
+@derive(Copy, Eq)
+pub struct BlockCacheEntry {
+    /// Cache generation (`0` = empty).
+    pub gen: u32
+    /// Numeric `block_state_id`.
+    pub state_id: u32
+    /// `xxh64("ns:path", 0)` of the owning block (`0` for air/unknown).
+    pub block_hash: u64
+    /// Bitmask of `BC_*` flags.
+    pub flags: u16
+    /// Own fluid height in `[0.0, 1.0]` (`8/9` for source, `0` when empty).
+    pub fluid_height: f32
+    /// First collision box index in `WorldRead.block_boxes`.
+    pub first_box: u32
+    /// Number of collision boxes (`0` = no collision).
+    pub box_count: u32
+    /// Inline first collision box `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub box0: [f32; 6]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn block_cache_empty() -> BlockCacheEntry {
+    BlockCacheEntry {
+        gen: 0u32
+        state_id: 0u32
+        block_hash: 0u64
+        flags: 0u16
+        fluid_height: 0.0f32
+        first_box: 0u32
+        box_count: 0u32
+        box0: [0.0f32; 6]
+    }
+}
+
+/// Direct-mapped cache of `BlockCacheEntry` indexed by `state_id`.
+pub struct BlockStateCache {
+    /// Current generation counter (incremented on `invalidate`).
+    pub gen: u32
+    /// Fixed-size slot array (`BLOCK_CACHE_SLOTS`).
+    pub slots: Vec<BlockCacheEntry>
+}
+
+/// Allocates a fresh `BlockStateCache`.
+pub fn BlockStateCache.new() -> BlockStateCache {
+    BlockStateCache {
+        gen: 1u32
+        slots: Vec.filled<BlockCacheEntry>(BLOCK_CACHE_SLOTS, block_cache_empty())
+    }
+}
+
+/// Invalidates all cached block states in O(1) (resets slots only on `u32` wrap).
+pub fn BlockStateCache.invalidate(mut c: BlockStateCache) {
+    if c.gen == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < c.slots.len() {
+            c.slots[i].gen = 0u32
+            i += 1u64
+        }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Extracts the base `"ns:path"` block name (stripping `[k=v,...]`) and optional `level` integer.
+priv fn parse_state_name_and_level(raw: str) -> (str, i32) {
+    let br: u64 = try {
+        raw.find("[")?
+    } catch {
+        NotFound { .. } => return (raw.clone(), -1i32),
+    }
+    let base: str = raw[0u64..br].clone()
+    let lvl: i32 = -1i32
+    let props: str = raw[(br + 1u64)..raw.len()].clone()
+    let pos_opt: Option<u64> = try {
+        .Some(props.find("level=")?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if pos_opt is .Some(lp) {
+        if lp == 0u64 || props.byte(lp - 1u64) == 44u8 {
+            let vs: u64 = lp + 6u64
+            let ve: u64 = vs
+            while ve < props.len() && props.byte(ve) >= 48u8 && props.byte(ve) <= 57u8 {
+                ve += 1u64
+            }
+            if ve > vs {
+                lvl = parse_i32_opt(props[vs..ve]) ?? -1i32
+            }
+        }
+    }
+    (move base, lvl)
+}
+
+/// Resolves and caches a `BlockCacheEntry` for `state_id`.
+pub fn BlockStateCache.get(
+    mut c: BlockStateCache,
+    state_id: u32,
+    ignore_blocks: Whitelist,
+) -> BlockCacheEntry needs { marrow.WorldRead, marrow.Data } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return block_cache_empty()
+    }
+    let slot: u64 = (state_id.to_u64() ^ (state_id.to_u64() >> 10u64)) & (BLOCK_CACHE_SLOTS - 1u64)
+    let cur: BlockCacheEntry = c.slots[slot]
+    if cur.gen == c.gen && cur.state_id == state_id {
+        return cur
+    }
+    let q: [u32; 1] = [state_id]
+    let fout: [marrow.BlockFacts; 1] = [marrow.block_facts_empty()]
+    let got: u32 = marrow.WorldRead.block_facts(q, mut fout)
+    let bf: marrow.BlockFacts = if got > 0u32 { fout[0u64] } else { marrow.block_facts_empty() }
+
+    let nbuf: [u8; 256] = [0u8; 256]
+    let nlen: i64 = marrow.WorldRead.block_state_name(state_id, mut nbuf)
+    let bhash: u64 = 0u64
+    let fluid_lvl: i32 = -1i32
+    if nlen > 0i64 && nlen <= 256i64 {
+        let name_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(nbuf[0u64..nlen.to_u64()])?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if name_opt is .Some(nm) {
+            let (base, lvl): (str, i32) = parse_state_name_and_level(nm)
+            bhash = prim.id_hash_full(base)
+            fluid_lvl = lvl
+        }
+    }
+    if bhash == 0u64 {
+        if marrow.WorldRead.block_meta(state_id) is .Some(bm) {
+            bhash = bm.block_hash
+        }
+    }
+
+    let fl: u16 = 0u16
+    if (bf.flags & marrow.BLOCK_KNOWN) != 0u32 { fl = fl | BC_KNOWN }
+    let is_water: bool = (bf.flags & marrow.BLOCK_FLUID_WATER) != 0u32
+    let is_lava: bool = (bf.flags & marrow.BLOCK_FLUID_LAVA) != 0u32
+    let is_any_fluid: bool = is_water || is_lava || (bf.flags & marrow.BLOCK_FLUID_ANY) != 0u32
+    let is_src: bool = (bf.flags & marrow.BLOCK_FLUID_SOURCE) != 0u32
+    if is_water { fl = fl | BC_WATER }
+    if is_lava { fl = fl | BC_LAVA }
+    if is_any_fluid { fl = fl | BC_HAS_FLUID }
+    if is_src { fl = fl | BC_FLUID_SOURCE }
+
+    // Upstream `isIgnored`: `weatherIgnoreBlocks.contains(state.getBlockHolder())`.
+    // Note: guard empty `entries` so clearing the ignore list ignores NO blocks (matches `getHeight`).
+    if ignore_blocks.entries.len() > 0u64 && bhash != 0u64 && ignore_blocks.contains_live(bhash) {
+        fl = fl | BC_IGNORED
+    }
+
+    let fh: f32 = if !is_any_fluid {
+        0.0f32
+    } else if is_src || fluid_lvl == 0i32 || fluid_lvl >= 8i32 || fluid_lvl < 0i32 {
+        8.0f32 / 9.0f32
+    } else {
+        let amt: i32 = clamp_i32(8i32 - fluid_lvl, 1i32, 8i32)
+        amt.to_f32() / 9.0f32
+    }
+
+    let b0: [f32; 6] = [0.0f32; 6]
+    if bf.box_count > 0u32 {
+        let _bg: u32 = marrow.WorldRead.block_boxes(bf.first_box, mut b0)
+        if bf.box_count == 1u32
+            && b0[0u64] <= 0.0001f32 && b0[1u64] <= 0.0001f32 && b0[2u64] <= 0.0001f32
+            && b0[3u64] >= 0.9999f32 && b0[4u64] >= 0.9999f32 && b0[5u64] >= 0.9999f32
+        {
+            fl = fl | BC_FULL_COLLISION
+        }
+    }
+    if (bf.flags & marrow.BLOCK_FULL_CUBE) != 0u32 && bf.box_count > 0u32 {
+        fl = fl | BC_FULL_COLLISION
+    }
+
+    let entry: BlockCacheEntry = BlockCacheEntry {
+        gen: c.gen
+        state_id: state_id
+        block_hash: bhash
+        flags: fl
+        fluid_height: fh
+        first_box: bf.first_box
+        box_count: bf.box_count
+        box0: b0
+    }
+    c.slots[slot] = entry
+    entry
+}
+
+/// Evaluates `VoxelShape.max` / `min` across a slice of packed `[minx,miny,minz,maxx,maxy,maxz]`
+/// boxes along `dir` at `(p1, p2)` and maps to block-local `(lx, ly, lz)` with `0.01` Z-fight offset.
+/// Matches upstream `ParticleSpawner.tickBlockFX` (including `fluid_h` on `FaceDir.Up`).
+@budget(max_heap_allocs: 0)
+pub fn sample_block_face_local(
+    boxes: [f32],
+    box_count: u64,
+    fluid_h: f32,
+    dir: FaceDir,
+    p1: f32,
+    p2: f32,
+) -> Option<(f32, f32, f32)> {
+    let positive: bool = dir == .Up || dir == .South || dir == .East
+    let found: bool = false
+    let best: f32 = if positive { -1000.0f32 } else { 1000.0f32 }
+    let i: u64 = 0u64
+    while i < box_count && (i + 1u64) * 6u64 <= boxes.len() {
+        let o: u64 = i * 6u64
+        let x0: f32 = boxes[o]
+        let y0: f32 = boxes[o + 1u64]
+        let z0: f32 = boxes[o + 2u64]
+        let x1: f32 = boxes[o + 3u64]
+        let y1: f32 = boxes[o + 4u64]
+        let z1: f32 = boxes[o + 5u64]
+        let inside: bool = match dir {
+            .Up => p2 >= x0 && p2 <= x1 && p1 >= z0 && p1 <= z1,
+            .Down => p2 >= x0 && p2 <= x1 && p1 >= z0 && p1 <= z1,
+            .South => p1 >= x0 && p1 <= x1 && p2 >= y0 && p2 <= y1,
+            .North => p1 >= x0 && p1 <= x1 && p2 >= y0 && p2 <= y1,
+            .East => p1 >= y0 && p1 <= y1 && p2 >= z0 && p2 <= z1,
+            .West => p1 >= y0 && p1 <= y1 && p2 >= z0 && p2 <= z1,
+        }
+        if inside {
+            let v: f32 = match dir {
+                .Up => y1,
+                .Down => y0,
+                .South => z1,
+                .North => z0,
+                .East => x1,
+                .West => x0,
+            }
+            if !found || (positive && v > best) || (!positive && v < best) {
+                best = v
+                found = true
+            }
+        }
+        i += 1u64
+    }
+    if dir == .Up && fluid_h > 0.0f32 {
+        if !found || fluid_h > best {
+            best = fluid_h
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    let coord: f32 = if positive { best + 0.01f32 } else { best - 0.01f32 }
+    match dir {
+        .Up => .Some((p2, coord, p1)),
+        .Down => .Some((p2, coord, p1)),
+        .South => .Some((p1, p2, coord)),
+        .North => .Some((p1, p2, coord)),
+        .East => .Some((coord, p1, p2)),
+        .West => .Some((coord, p1, p2)),
+    }
+}
+
+/// Live wrapper for `sample_block_face_local` reading extra boxes only when `box_count > 1`.
+pub fn sample_entry_face_local(
+    entry: BlockCacheEntry,
+    fluid_h: f32,
+    dir: FaceDir,
+    p1: f32,
+    p2: f32,
+) -> Option<(f32, f32, f32)> needs { marrow.WorldRead } {
+    if entry.box_count <= 1u32 {
+        return sample_block_face_local(entry.box0, entry.box_count.to_u64(), fluid_h, dir, p1, p2)
+    }
+    let n: u64 = if entry.box_count.to_u64() > MAX_INLINE_BOXES { MAX_INLINE_BOXES } else { entry.box_count.to_u64() }
+    let buf: [f32; 96] = [0.0f32; 96]
+    let got: u32 = marrow.WorldRead.block_boxes(entry.first_box, mut buf[0u64..(n * 6u64)])
+    let cnt: u64 = if got.to_u64() < n { got.to_u64() } else { n }
+    sample_block_face_local(buf, cnt, fluid_h, dir, p1, p2)
+}
+
+// ---------------------------------------------------------------------------
+// AppearanceCache (working-slice TintType.MAP until GAP-PR-04 MapColor lands)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct AppearSlot {
+    pub gen: u32
+    pub state_id: u32
+    pub top_rgb: u32
+}
+
+/// Direct-mapped cache of `WorldRead.block_appearance` top-face RGB colors.
+pub struct AppearanceCache {
+    /// Last observed `WorldRead.appearance_epoch()`.
+    pub epoch: u64
+    /// Current generation counter.
+    pub gen: u32
+    priv slots: Vec<AppearSlot>
+}
+
+/// Allocates a fresh `AppearanceCache`.
+pub fn AppearanceCache.new() -> AppearanceCache {
+    AppearanceCache {
+        epoch: 0u64
+        gen: 1u32
+        slots: Vec.filled<AppearSlot>(APPEAR_CACHE_SLOTS, AppearSlot { gen: 0u32, state_id: 0u32, top_rgb: 0x00D5_C98Cu32 })
+    }
+}
+
+/// Invalidates all cached appearance entries.
+pub fn AppearanceCache.invalidate(mut c: AppearanceCache) {
+    if c.gen == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < c.slots.len() { c.slots[i].gen = 0u32; i += 1u64 }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Returns a `0x00RRGGBB` surface color for `state_id` from `WorldRead.block_appearance`
+/// (top face `UP = 1`, else first non-transparent face).
+/// Awaits GAP-PR-04 for exact `Block.defaultMapColor().calculateARGBColor(NORMAL)`.
+pub fn AppearanceCache.surface_rgb(mut c: AppearanceCache, state_id: u32) -> u32 needs { marrow.WorldRead } {
+    if state_id == 0u32 || state_id == marrow.BLOCK_UNLOADED {
+        return 0x00D5_C98Cu32
+    }
+    let idx: u64 = state_id.to_u64() & (APPEAR_CACHE_SLOTS - 1u64)
+    if c.slots[idx].gen == c.gen && c.slots[idx].state_id == state_id {
+        return c.slots[idx].top_rgb
+    }
+    let q: [u32; 1] = [state_id]
+    let out: [marrow.BlockAppearance; 1] = [marrow.block_appearance_empty()]
+    let got: u32 = marrow.WorldRead.block_appearance(q, mut out)
+    let rgb: u32 = 0x00D5_C98Cu32
+    if got > 0u32 {
+        let up_rgba: u32 = out[0u64].face_rgba[1u64]
+        if (up_rgba & 0xFFu32) > 0u32 {
+            rgb = (up_rgba >> 8u32) & 0x00FF_FFFFu32
+        } else {
+            let fi: u64 = 0u64
+            while fi < 6u64 {
+                let fr: u32 = out[0u64].face_rgba[fi]
+                if (fr & 0xFFu32) > 0u32 {
+                    rgb = (fr >> 8u32) & 0x00FF_FFFFu32
+                    break
+                }
+                fi += 1u64
+            }
+        }
+    }
+    c.slots[idx] = AppearSlot { gen: c.gen, state_id: state_id, top_rgb: rgb }
+    rgb
+}
+
+// ---------------------------------------------------------------------------
+// BiomeCache (working-slice climate bridge until GAP-VIS-06 biome_climate_at)
+// ---------------------------------------------------------------------------
+
+/// Resolved climate snapshot for one biome sample.
+@derive(Copy, Eq)
+pub struct BiomeSample {
+    /// Numeric biome registry ID.
+    pub biome_id: u32
+    /// `xxh64("ns:path", 0)` of the biome (`0` if registry not yet loaded).
+    pub biome_hash: u64
+    /// Precipitation kind at the queried position.
+    pub precipitation: Precipitation
+    /// `Biome.getBaseTemperature()`.
+    pub base_temp: f32
+    /// Water tint `0x00RRGGBB` (unblended until `GAP-VIS-06`).
+    pub water_rgb: u32
+}
+
+@derive(Copy, Eq)
+priv struct BiomeTintSlot {
+    pub gen: u32
+    pub biome_id: u32
+    pub water_rgb: u32
+}
+
+/// Cache of `minecraft:worldgen/biome` names, hashes, `BiomeTint` water colors,
+/// and vanilla `26.4.1` base climate metadata.
+pub struct BiomeCache {
+    /// `true` once `Data.registry_ids("minecraft:worldgen/biome")` succeeded.
+    pub loaded: bool
+    /// Biome IDs in exact registry order (`names[biome_id]`).
+    pub names: Vec<str>
+    /// `xxh64` of each entry in `names`.
+    pub hashes: Vec<u64>
+    /// `has_precipitation` per biome ID (vanilla `26.4.1` bridge; see `GAP-VIS-06`).
+    pub has_precip: Vec<bool>
+    /// `base_temp` per biome ID (vanilla `26.4.1` bridge; see `GAP-VIS-06`).
+    pub base_temps: Vec<f32>
+    /// Tint cache generation.
+    pub tint_gen: u32
+    priv tints: Vec<BiomeTintSlot>
+}
+
+/// Allocates a fresh `BiomeCache`.
+pub fn BiomeCache.new() -> BiomeCache {
+    BiomeCache {
+        loaded: false
+        names: Vec.new<str>()
+        hashes: Vec.new<u64>()
+        has_precip: Vec.new<bool>()
+        base_temps: Vec.new<f32>()
+        tint_gen: 1u32
+        tints: Vec.filled<BiomeTintSlot>(BIOME_CACHE_SLOTS, BiomeTintSlot { gen: 0u32, biome_id: 0u32, water_rgb: DEFAULT_WATER_RGB })
+    }
+}
+
+/// Resets biome registry and tint caches on world/dimension change.
+pub fn BiomeCache.reset(mut c: BiomeCache) {
+    c.loaded = false
+    c.names.clear()
+    c.hashes.clear()
+    c.has_precip.clear()
+    c.base_temps.clear()
+    c.invalidate_tints()
+}
+
+/// Invalidates cached `BiomeTint` water colors.
+pub fn BiomeCache.invalidate_tints(mut c: BiomeCache) {
+    if c.tint_gen == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < c.tints.len() { c.tints[i].gen = 0u32; i += 1u64 }
+        c.tint_gen = 1u32
+    } else {
+        c.tint_gen += 1u32
+    }
+}
+
+/// Exact `(has_precipitation, temperature)` from vanilla Minecraft `26.4.1`
+/// `data/minecraft/worldgen/biome/*.json` (all 68 biomes).
+/// Isolated working-slice bridge; `GAP-VIS-06` `WorldRead.biome_climate_at` replaces
+/// this for modded/datapack biomes, `frozen` modifier, `TEMPERATURE_NOISE`, and `sea_level`.
+@budget(max_heap_allocs: 0)
+pub fn vanilla_264_biome_climate(id: str) -> (bool, f32) {
+    // Dry (has_precipitation = false)
+    if id == "minecraft:desert" || id == "minecraft:badlands"
+        || id == "minecraft:eroded_badlands" || id == "minecraft:wooded_badlands"
+        || id == "minecraft:savanna" || id == "minecraft:savanna_plateau"
+        || id == "minecraft:windswept_savanna"
+        || id == "minecraft:nether_wastes" || id == "minecraft:soul_sand_valley"
+        || id == "minecraft:crimson_forest" || id == "minecraft:warped_forest"
+        || id == "minecraft:basalt_deltas"
+    {
+        return (false, 2.0f32)
+    }
+    if id == "minecraft:the_end" || id == "minecraft:end_barrens"
+        || id == "minecraft:end_highlands" || id == "minecraft:end_midlands"
+        || id == "minecraft:small_end_islands" || id == "minecraft:the_void"
+    {
+        return (false, 0.5f32)
+    }
+    // Snowy (temperature < 0.15)
+    if id == "minecraft:frozen_peaks" || id == "minecraft:jagged_peaks" { return (true, -0.7f32) }
+    if id == "minecraft:snowy_taiga" { return (true, -0.5f32) }
+    if id == "minecraft:snowy_slopes" { return (true, -0.3f32) }
+    if id == "minecraft:grove" { return (true, -0.2f32) }
+    if id == "minecraft:snowy_plains" || id == "minecraft:ice_spikes"
+        || id == "minecraft:frozen_river" || id == "minecraft:frozen_ocean"
+        || id == "minecraft:ice_caves"
+    {
+        return (true, 0.0f32)
+    }
+    if id == "minecraft:snowy_beach" { return (true, 0.05f32) }
+    // Cool / temperate / warm
+    if id == "minecraft:windswept_hills" || id == "minecraft:windswept_gravelly_hills"
+        || id == "minecraft:windswept_forest" || id == "minecraft:stony_shore"
+    {
+        return (true, 0.2f32)
+    }
+    if id == "minecraft:taiga" || id == "minecraft:old_growth_spruce_taiga" { return (true, 0.25f32) }
+    if id == "minecraft:old_growth_pine_taiga" { return (true, 0.3f32) }
+    if id == "minecraft:birch_forest" || id == "minecraft:old_growth_birch_forest"
+        || id == "minecraft:dappled_forest"
+    {
+        return (true, 0.6f32)
+    }
+    if id == "minecraft:forest" || id == "minecraft:flower_forest"
+        || id == "minecraft:dark_forest" || id == "minecraft:pale_garden"
+    {
+        return (true, 0.7f32)
+    }
+    if id == "minecraft:plains" || id == "minecraft:sunflower_plains"
+        || id == "minecraft:beach" || id == "minecraft:swamp"
+        || id == "minecraft:mangrove_swamp" || id == "minecraft:deep_dark"
+        || id == "minecraft:dripstone_caves" || id == "minecraft:sulfur_caves"
+    {
+        return (true, 0.8f32)
+    }
+    if id == "minecraft:mushroom_fields" { return (true, 0.9f32) }
+    if id == "minecraft:jungle" || id == "minecraft:bamboo_jungle"
+        || id == "minecraft:sparse_jungle"
+    {
+        return (true, 0.95f32)
+    }
+    if id == "minecraft:stony_peaks" { return (true, 1.0f32) }
+    // Oceans, river, meadow, cherry_grove, lush_caves, deep_frozen_ocean (base 0.5)
+    (true, 0.5f32)
+}
+
+/// Evaluates precipitation from `(has_precip, base_temp, y)` using vanilla's `0.15`
+/// threshold and `0.00125` per-block lapse rate above `y = 80` (without `TEMPERATURE_NOISE`;
+/// exact parity awaits `GAP-VIS-06` `WorldRead.biome_climate_at`).
+@budget(max_heap_allocs: 0)
+pub fn approx_precipitation(has_precip: bool, base_temp: f32, y: i32) -> Precipitation {
+    if !has_precip {
+        return .None
+    }
+    let temp: f32 = if y > 80i32 {
+        base_temp - (y - 80i32).to_f32() * 0.05f32 / 40.0f32
+    } else {
+        base_temp
+    }
+    if temp < 0.15f32 { .Snow } else { .Rain }
+}
+
+/// Reads a newline-delimited UTF-8 listing from `Data.registry_ids`.
+pub fn read_registry_id_list(reg_hash: u64) -> Vec<str> needs { marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.registry_ids(reg_hash, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_REGISTRY_BYTES {
+        return out
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.registry_ids(reg_hash, mut buf)
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return out
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Reads sorted `"#ns:path"` tag names for `kind` (`TAG_KIND_BLOCK` or `TAG_KIND_BIOME`).
+pub fn read_tag_id_list(kind: u8) -> Vec<str> needs { marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.tag_ids(kind, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_REGISTRY_BYTES {
+        return out
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.tag_ids(kind, mut buf)
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return out
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 {
+            out.push("#${t}")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Reads all `"#ns:path"` tags containing `entry_hash` for `kind` (via `Data.entry_tags`).
+pub fn read_entry_tags(kind: u8, entry_hash: u64) -> Vec<str> needs { marrow.Data } {
+    let out: Vec<str> = Vec.new<str>()
+    if entry_hash == 0u64 { return out }
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.entry_tags(kind, entry_hash, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_REGISTRY_BYTES {
+        return out
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.entry_tags(kind, entry_hash, mut buf)
+    if got <= 0i64 || got.to_u64() > buf.len() {
+        return out
+    }
+    let text: str = try {
+        std.text.from_utf8_slice(buf.view_of()[0u64..got.to_u64()])?
+    } catch {
+        std.Malformed { .. } => return out,
+    }
+    let lines: Vec<str> = text.lines()
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let t: str = lines[i].trim()
+        if t.len() > 0u64 {
+            out.push("#${t}")
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Ensures `minecraft:worldgen/biome` names and hashes are loaded.
+pub fn BiomeCache.ensure_loaded(mut c: BiomeCache, reg_biome_hash: u64) needs { marrow.Data } {
+    if c.loaded { return }
+    let ids: Vec<str> = read_registry_id_list(reg_biome_hash)
+    if ids.len() == 0u64 { return }
+    c.names.clear()
+    c.hashes.clear()
+    c.has_precip.clear()
+    c.base_temps.clear()
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let nm: str = ids[i].clone()
+        let (hp, bt): (bool, f32) = vanilla_264_biome_climate(nm)
+        c.hashes.push(prim.id_hash_full(nm))
+        c.has_precip.push(hp)
+        c.base_temps.push(bt)
+        c.names.push(move nm)
+        i += 1u64
+    }
+    c.loaded = true
+}
+
+/// Returns the cached water tint `0x00RRGGBB` for `biome_id`.
+pub fn BiomeCache.water_rgb(mut c: BiomeCache, biome_id: u32) -> u32 needs { marrow.WorldRead } {
+    let idx: u64 = biome_id.to_u64() & (BIOME_CACHE_SLOTS - 1u64)
+    if c.tints[idx].gen == c.tint_gen && c.tints[idx].biome_id == biome_id {
+        return c.tints[idx].water_rgb
+    }
+    let q: [u32; 1] = [biome_id]
+    let out: [marrow.BiomeTint; 1] = [marrow.biome_tint_empty()]
+    let got: u32 = marrow.WorldRead.biome_tints(q, mut out)
+    let rgb: u32 = if got > 0u32 && out[0u64].water_rgb != 0u32 {
+        out[0u64].water_rgb & 0x00FF_FFFFu32
+    } else {
+        DEFAULT_WATER_RGB
+    }
+    c.tints[idx] = BiomeTintSlot { gen: c.tint_gen, biome_id: biome_id, water_rgb: rgb }
+    rgb
+}
+
+/// Returns the `"ns:path"` name of `biome_id`, or `"[unregistered <id>]"`.
+pub fn BiomeCache.name_of(c: BiomeCache, biome_id: u32) -> str {
+    let idx: u64 = biome_id.to_u64()
+    if idx < c.names.len() {
+        c.names[idx].clone()
+    } else {
+        "[unregistered ${biome_id}]"
+    }
+}
+
+/// Samples the biome at `(x, y, z)` and evaluates precipitation at `temp_y`
+/// (supports `compat.use_heightmap_temp`).
+pub fn BiomeCache.sample(
+    mut c: BiomeCache,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    temp_y: i32,
+) -> BiomeSample needs { marrow.WorldRead } {
+    let bid: u32 = marrow.WorldRead.biome_at(dim, x, y, z)
+    let idx: u64 = bid.to_u64()
+    let (bh, hp, bt): (u64, bool, f32) = if idx < c.hashes.len() {
+        (c.hashes[idx], c.has_precip[idx], c.base_temps[idx])
+    } else {
+        (0u64, dim == 0i32, 0.8f32)
+    }
+    let wrgb: u32 = c.water_rgb(bid)
+    BiomeSample {
+        biome_id: bid
+        biome_hash: bh
+        precipitation: approx_precipitation(hp, bt, temp_y)
+        base_temp: bt
+        water_rgb: wrgb
+    }
+}
+
+/// Returns `true` when `biome_hash` is in `#c:in_overworld` (or `#minecraft:is_overworld`).
+@budget(max_heap_allocs: 0)
+pub fn biome_is_overworld(kh: KnownHashes, biome_hash: u64) -> bool needs { marrow.Data } {
+    if biome_hash == 0u64 { return false }
+    let key: resource.ResourceKey = resource.key_from_bits(biome_hash)
+    marrow.Data.tag_has(kh.tag_c_in_overworld, key) || marrow.Data.tag_has(kh.tag_mc_is_overworld, key)
+}
+
+// ---------------------------------------------------------------------------
+// HeightCache (80-tick direct-mapped cache; GAP-VIS-06 swaps query_default_height)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct HeightSlot {
+    pub gen: u32
+    pub x: i32
+    pub z: i32
+    pub default_y: i32
+    pub custom_y: i32
+}
+
+/// Direct-mapped `(x, z)` surface-height cache matching upstream `ParticleSpawner.heightCache`.
+pub struct HeightCache {
+    /// Current generation counter.
+    pub gen: u32
+    /// Last `game_time` checked for the 80-tick periodic clear.
+    pub last_tick: i64
+    priv slots: Vec<HeightSlot>
+}
+
+/// Allocates a fresh `HeightCache`.
+pub fn HeightCache.new() -> HeightCache {
+    HeightCache {
+        gen: 1u32
+        last_tick: -1i64
+        slots: Vec.filled<HeightSlot>(HEIGHT_CACHE_SLOTS, HeightSlot { gen: 0u32, x: 0i32, z: 0i32, default_y: 0i32, custom_y: 0i32 })
+    }
+}
+
+/// Clears all cached column heights in O(1).
+pub fn HeightCache.clear(mut c: HeightCache) {
+    if c.gen == 0xFFFF_FFFFu32 {
+        let i: u64 = 0u64
+        while i < c.slots.len() { c.slots[i].gen = 0u32; i += 1u64 }
+        c.gen = 1u32
+    } else {
+        c.gen += 1u32
+    }
+}
+
+/// Clears the cache every `80` game ticks (matching upstream `ParticleSpawner.getHeight`).
+pub fn HeightCache.sync_tick(mut c: HeightCache, game_time: i64) {
+    if game_time != c.last_tick {
+        if game_time >= 0i64 && (game_time % HEIGHT_CACHE_CLEAR_TICKS) == 0i64 {
+            c.clear()
+        }
+        c.last_tick = game_time
+    }
+}
+
+/// Floors an `f64` coordinate to `i32` (exact for negative coordinates, matching `Mth.floor`).
+@budget(max_heap_allocs: 0)
+pub fn floor_i32(v: f64) -> i32 {
+    if !std.f64.is_finite(v) { return 0i32 }
+    let f: f64 = std.f64.floor(v)
+    if f <= -30_000_000.0f64 { -30_000_000i32 }
+    else if f >= 30_000_000.0f64 { 30_000_000i32 }
+    else { f.to_i32() }
+}
+
+/// Returns `true` when the chunk containing block `(x, z)` is loaded.
+@budget(max_heap_allocs: 0)
+pub fn is_block_loaded(dim: i32, x: i32, z: i32) -> bool needs { marrow.WorldRead } {
+    marrow.WorldRead.is_loaded(dim, x >> 4i32, z >> 4i32)
+}
+
+/// Queries the highest colliding/fluid block `y + 1` in column `(x, z)` using downward
+/// `WorldRead.raycast_shapes` segments (1-3 SDK calls; isolated bridge awaiting
+/// `GAP-VIS-06` `WorldRead.heightmap_y(dim, MOTION_BLOCKING, x, z)`).
+pub fn query_default_height(dim: i32, x: i32, z: i32, min_y: i32, max_y: i32) -> i32 needs { marrow.WorldRead } {
+    let dir: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }
+    let flags: u32 = marrow.RAYCAST_COLLISION | marrow.RAYCAST_HIT_FLUIDS
+    let cur_top: i32 = max_y + 1i32
+    let seg: i32 = 400i32
+    let ox: f64 = x.to_f64() + 0.5f64
+    let oz: f64 = z.to_f64() + 0.5f64
+    let steps: u32 = 0u32
+    while cur_top > min_y && steps < 8u32 {
+        let span: i32 = if cur_top - min_y > seg { seg } else { cur_top - min_y }
+        let origin: marrow.Vec3d = marrow.Vec3d { x: ox, y: cur_top.to_f64() + 0.25f64, z: oz }
+        if marrow.WorldRead.raycast_shapes(dim, origin, dir, (span.to_f32() + 0.5f32), flags) is .Some(hit) {
+            if hit.y >= min_y {
+                return hit.y + 1i32
+            }
+        }
+        cur_top -= span
+        steps += 1u32
+    }
+    min_y
+}
+
+@overflow(wrap)
+@budget(max_heap_allocs: 0)
+priv fn height_slot_idx(x: i32, z: i32) -> u64 {
+    let ux: u64 = (x.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let uz: u64 = (z.to_i64() & 0xFFFF_FFFFi64).to_u64()
+    let h: u64 = (ux * 0x9E37_79B1u64) ^ (uz * 0x85EB_CA77u64)
+    (h ^ (h >> 13u64)) & (HEIGHT_CACHE_SLOTS - 1u64)
+}
+
+/// Returns `(custom_y, default_y)` for `(x, z)`, stepping down through non-fluid
+/// collisionless and `weather_ignore_blocks` states (matches `ParticleSpawner.calculateHeight`).
+pub fn HeightCache.get_pair(
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    dim: i32,
+    x: i32,
+    z: i32,
+    min_y: i32,
+    max_y: i32,
+    ignore_blocks: Whitelist,
+) -> (i32, i32) needs { marrow.WorldRead, marrow.Data } {
+    let idx: u64 = height_slot_idx(x, z)
+    let cur: HeightSlot = hc.slots[idx]
+    if cur.gen == hc.gen && cur.x == x && cur.z == z {
+        return (cur.custom_y, cur.default_y)
+    }
+    let def_y: i32 = query_default_height(dim, x, z, min_y, max_y)
+    let cust_y: i32 = if ignore_blocks.entries.len() == 0u64 {
+        def_y
+    } else {
+        let y: i32 = def_y - 1i32
+        let guard: u32 = 0u32
+        while y >= min_y && guard < 128u32 {
+            let sid: u32 = marrow.WorldRead.get_block(dim, x, y, z)
+            if sid == marrow.BLOCK_UNLOADED { break }
+            if sid == 0u32 {
+                y -= 1i32
+                guard += 1u32
+                continue
+            }
+            let e: BlockCacheEntry = bc.get(sid, ignore_blocks)
+            let non_fluid: bool = (e.flags & BC_HAS_FLUID) == 0u16
+            let no_col: bool = e.box_count == 0u32
+            let ignored: bool = (e.flags & BC_IGNORED) != 0u16
+            if non_fluid && (no_col || ignored) {
+                y -= 1i32
+                guard += 1u32
+            } else {
+                break
+            }
+        }
+        y + 1i32
+    }
+    hc.slots[idx] = HeightSlot { gen: hc.gen, x: x, z: z, default_y: def_y, custom_y: cust_y }
+    (cust_y, def_y)
+}
+
+/// Evaluates `ParticleData.TintType.applyTint` into normalized `(r, g, b)` in `[0.0, 1.0]`.
+@budget(max_heap_allocs: 0)
+pub fn compute_tint_rgb(
+    tint_type: TintType,
+    custom_tint: u32,
+    water_rgb: u32,
+    map_rgb: u32,
+    tint_mix: f32,
+    rain_level: f32,
+    shaders_active: bool,
+    dont_tint_with_shaders: bool,
+    map_variance: f32,
+) -> (f32, f32, f32) {
+    let fog_r: f32 = ((UPSTREAM_FOG_COLOR_RGB >> 16u32) & 0xFFu32).to_f32()
+    let fog_g: f32 = ((UPSTREAM_FOG_COLOR_RGB >> 8u32) & 0xFFu32).to_f32()
+    let fog_b: f32 = (UPSTREAM_FOG_COLOR_RGB & 0xFFu32).to_f32()
+    match tint_type {
+        .Water => {
+            if shaders_active && dont_tint_with_shaders {
+                return (1.0f32, 1.0f32, 1.0f32)
+            }
+            let wr: f32 = ((water_rgb >> 16u32) & 0xFFu32).to_f32()
+            let wg: f32 = ((water_rgb >> 8u32) & 0xFFu32).to_f32()
+            let wb: f32 = (water_rgb & 0xFFu32).to_f32()
+            let t: f32 = math.clamp_f32(tint_mix, 0.0f32, 1.0f32)
+            (
+                (wr + (fog_r - wr) * t) / 255.0f32,
+                (wg + (fog_g - wg) * t) / 255.0f32,
+                (wb + (fog_b - wb) * t) / 255.0f32,
+            )
+        },
+        .Fog => {
+            let rl: f32 = math.clamp_f32(rain_level, 0.0f32, 1.0f32)
+            let mul: f32 = 0.7f32 + ((-rl + 1.0f32) * 0.2f32)
+            (fog_r * mul / 255.0f32, fog_g * mul / 255.0f32, fog_b * mul / 255.0f32)
+        },
+        .Map => {
+            let mr: f32 = ((map_rgb >> 16u32) & 0xFFu32).to_f32()
+            let mg: f32 = ((map_rgb >> 8u32) & 0xFFu32).to_f32()
+            let mb: f32 = (map_rgb & 0xFFu32).to_f32()
+            let v: f32 = math.clamp_f32(map_variance, 0.0f32, 1.0f32)
+            (mr / 255.0f32 * v, mg / 255.0f32 * v, mb / 255.0f32 * v)
+        },
+        .Custom => {
+            let cr: f32 = ((custom_tint >> 16u32) & 0xFFu32).to_f32()
+            let cg: f32 = ((custom_tint >> 8u32) & 0xFFu32).to_f32()
+            let cb: f32 = (custom_tint & 0xFFu32).to_f32()
+            (cr / 255.0f32, cg / 255.0f32, cb / 255.0f32)
+        },
+        .None => (1.0f32, 1.0f32, 1.0f32),
+    }
+}

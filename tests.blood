@@ -1,0 +1,353 @@
+namespace particlerain
+
+// Pure-Blood unit, property, edge-case, and `@budget(max_heap_allocs: 0)` tests
+// covering RNG, enums, whitelist, color codec, wind, `particles.json` merge/diff,
+// `TextureUtil` (boost_alpha, desaturate, sheet split/merge, Bresenham ripple),
+// `VoxelShape` face sampling, tinting, fading, collision/bounce, velocity quads,
+// `TBL_SOUND` `register_content`, and command parsing.
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let d: f32 = if a > b { a - b } else { b - a }
+    d <= eps
+}
+
+test "rng_bounds_and_determinism" {
+    let r1: JavaRandom = JavaRandom.from_seed(12345u64)
+    let r2: JavaRandom = JavaRandom.from_seed(12345u64)
+    let i: u32 = 0u32
+    while i < 200u32 {
+        let a: i32 = r1.next_int(17i32)
+        let b: i32 = r2.next_int(17i32)
+        assert a == b && a >= 0i32 && a < 17i32
+        let p: i32 = r1.next_int(16i32)
+        let _p2: i32 = r2.next_int(16i32)
+        assert p >= 0i32 && p < 16i32
+        let f: f32 = r1.next_float()
+        let _f2: f32 = r2.next_float()
+        assert f >= 0.0f32 && f < 1.0f32
+        let tr: f64 = r1.triangle(10.0f64, 5.0f64)
+        let _tr2: f64 = r2.triangle(10.0f64, 5.0f64)
+        assert tr >= 5.0f64 && tr <= 15.0f64
+        i += 1u32
+    }
+    assert r1.next_int(0i32) == 0i32
+    assert r1.next_int(-5i32) == 0i32
+}
+
+test "register_content_emits_4_weather_sounds_and_0_particles" {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    register_content(mut b)
+    let raw: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    assert content.count_of(raw.view_of(), content.TBL_SOUND) == 4u32
+    assert content.count_of(raw.view_of(), content.TBL_PARTICLE) == 0u32
+    assert content.find_sound(raw.view_of(), prim.id_hash_full(SOUND_SNOW_ID)).is_some()
+    assert content.find_sound(raw.view_of(), prim.id_hash_full(SOUND_SNOW_ABOVE_ID)).is_some()
+    assert content.find_sound(raw.view_of(), prim.id_hash_full(SOUND_SANDSTORM_ID)).is_some()
+    assert content.find_sound(raw.view_of(), prim.id_hash_full(SOUND_SANDSTORM_ABOVE_ID)).is_some()
+}
+
+test "enums_weather_and_rain_sprite_untinted" {
+    assert weather_is_current(.DuringWeather, 0.01f32, 0.0f32, 0i32)
+    assert !weather_is_current(.DuringWeather, 0.0f32, 0.0f32, 0i32)
+    assert weather_is_current(.OnlyDuringNormalWeather, 0.5f32, 0.0f32, 0i32)
+    assert !weather_is_current(.OnlyDuringNormalWeather, 0.5f32, 0.1f32, 0i32)
+    // v4.0.4 fix: heavy rain requires rain > 0.9 AND thunder > 0
+    assert !weather_is_current(.OnlyDuringStormyWeather, 0.85f32, 1.0f32, 0i32)
+    assert weather_is_current(.OnlyDuringStormyWeather, 0.95f32, 0.2f32, 0i32)
+    assert weather_is_current(.AfterWeather, 0.0f32, 0.0f32, 1i32)
+    assert !weather_is_current(.AfterWeather, 0.0f32, 0.0f32, 0i32)
+    assert weather_is_current(.Clear, 0.0f32, 0.0f32, 0i32)
+    assert !weather_is_current(.Clear, 0.05f32, 0.0f32, 0i32)
+    assert weather_is_current(.Always, 0.0f32, 0.0f32, 0i32)
+
+    assert is_rain_sprite_untinted_when_disabled("particlerain:rain_0")
+    assert is_rain_sprite_untinted_when_disabled("particlerain:rain_15")
+    assert !is_rain_sprite_untinted_when_disabled("particlerain:rain_16")
+    assert is_rain_sprite_untinted_when_disabled("particlerain:heavy_rain_3")
+    assert !is_rain_sprite_untinted_when_disabled("particlerain:snow_0")
+    assert !is_rain_sprite_untinted_when_disabled("particlerain:ripple_0")
+}
+
+test "whitelist_identifier_and_color_codec" {
+    assert normalize_identifier("sand") == .Some("minecraft:sand")
+    assert normalize_identifier("c:in_overworld") == .Some("c:in_overworld")
+    assert normalize_identifier("minecraft:mineable/pickaxe") == .Some("minecraft:mineable/pickaxe")
+    assert normalize_identifier("").is_none()
+    assert normalize_identifier("Bad:Case").is_none()
+    assert normalize_identifier("a:b:c").is_none()
+    assert normalize_identifier(":path").is_none()
+    assert normalize_identifier("ns:").is_none()
+
+    let h_sand: u64 = prim.id_hash_full("minecraft:sand")
+    let h_stone: u64 = prim.id_hash_full("minecraft:stone")
+    let t_sand: u64 = prim.id_hash_full("minecraft:sand")
+    let t_dir: u64 = prim.id_hash_full("minecraft:dirt")
+
+    let empty: Whitelist = Whitelist.empty()
+    assert empty.contains_pure(h_stone, [])
+
+    let wl: Whitelist = Whitelist.from_entries(true, ["#minecraft:dirt", "minecraft:sand"])
+    assert wl.contains_pure(h_sand, [])
+    assert wl.contains_pure(h_stone, [t_dir])
+    assert !wl.contains_pure(h_stone, [t_sand])
+
+    let bl: Whitelist = Whitelist.from_entries(false, ["minecraft:sand", "#minecraft:dirt"])
+    assert !bl.contains_pure(h_sand, [])
+    assert !bl.contains_pure(h_stone, [t_dir])
+    assert bl.contains_pure(h_stone, [])
+
+    assert parse_color_hex("#B9D3FB") == .Some(0x00B9_D3FBu32)
+    assert parse_color_hex("0x00ff10") == .Some(0x0000_FF10u32)
+    assert parse_color_hex("255") == .Some(0x0000_00FFu32)
+    assert parse_color_hex("#GGGGGG").is_none()
+    assert parse_color_hex("#1234567").is_none()
+    assert format_color_hex(0x000A_1B2Cu32) == "#0A1B2C"
+}
+
+test "wind_math_and_zero_strength" {
+    assert approx_eq(y_level_wind_multiplier(40.0f64), 0.0f32, 0.0001f32)
+    assert approx_eq(y_level_wind_multiplier(50.0f64), 0.0f32, 0.0001f32)
+    assert approx_eq(y_level_wind_multiplier(70.0f64), 0.5f32, 0.0001f32)
+    assert approx_eq(y_level_wind_multiplier(90.0f64), 1.0f32, 0.0001f32)
+    assert approx_eq(y_level_wind_multiplier(200.0f64), 1.0f32, 0.0001f32)
+
+    let (zx, zz) = get_wind(0.0f32, 0.15f32, 0.1f32, true, 100i64, 10.0f64, 100.0f64, 10.0f64)
+    assert zx == 0.0f32 && zz == 0.0f32
+
+    let (ux, uz) = get_wind(0.03f32, 0.15f32, 0.1f32, true, 100i64, 10.0f64, 20.0f64, 10.0f64)
+    assert ux == 0.0f32 && uz == 0.0f32
+
+    // At y=100, wind is always <= 0 (reversed in v4.0.3 to match cloud drift).
+    let (wx, wz) = get_wind(0.03f32, 0.15f32, 0.1f32, true, 0i64, 0.0f64, 100.0f64, 0.0f64)
+    assert approx_eq(wx, -0.03f32, 0.0001f32)
+    assert approx_eq(wz, -0.03f32, 0.0001f32)
+
+    let (sx, sz) = apply_spawn_wind(0.0f64, 0.0f64, wx, wz, 0.4f32)
+    assert approx_eq(sx.to_f32(), -0.12f32, 0.0001f32)
+    assert approx_eq(sz.to_f32(), -0.12f32, 0.0001f32)
+}
+
+test "particles_json_merge_empty_skip_corrupt_and_diff_roundtrip" {
+    let pack: Vec<ParticleData> = default_pack_particles()
+    assert pack.len() == 16u64
+
+    // Unmodified diff is `{}`.
+    assert encode_custom_particles_json(pack.view_of(), pack.view_of()) == "{}"
+
+    // Partial override + empty `{}` skip + new custom particle.
+    let active: Vec<ParticleData> = clone_particle_list(pack.view_of())
+    let patch: str = "{\"rain\":{\"enabled\":false,\"size\":1.25,\"customTint\":\"#112233\",\"tintType\":\"CUSTOM\"},\"snow\":{},\"my_sparks\":{\"density\":0.35,\"weather\":\"CLEAR\",\"precipitation\":[\"NONE\",\"RAIN\"],\"lifetime\":40,\"unknownKey\":{\"nested\":[1,2,3]}}}"
+    let pb: Vec<u8> = std.bytes.of_str(patch)
+    assert merge_particles_json(pb.view_of(), mut active)
+    assert active.len() == 17u64
+    let ri: u64 = find_particle_idx(active.view_of(), "rain") ?? 999u64
+    assert !active[ri].enabled
+    assert approx_eq(active[ri].size, 1.25f32, 0.0001f32)
+    assert approx_eq(active[ri].gravity, 0.9f32, 0.0001f32) // preserved!
+    assert active[ri].tint_type == .Custom
+    assert active[ri].custom_tint == 0x0011_2233u32
+
+    let si: u64 = find_particle_idx(active.view_of(), "snow") ?? 999u64
+    assert active[si].enabled && approx_eq(active[si].density, 0.5f32, 0.0001f32)
+
+    let mi: u64 = find_particle_idx(active.view_of(), "my_sparks") ?? 999u64
+    assert active[mi].weather == .Clear
+    assert active[mi].precipitation_mask == (PRECIP_BIT_NONE | PRECIP_BIT_RAIN)
+    assert active[mi].lifetime == 40i32
+
+    // Diff encode and re-merge over fresh pack.
+    let diff: str = encode_custom_particles_json(active.view_of(), pack.view_of())
+    assert diff.contains("\"rain\"")
+    assert diff.contains("\"my_sparks\"")
+    assert !diff.contains("\"snow\"")
+    let re: Vec<ParticleData> = clone_particle_list(pack.view_of())
+    let db: Vec<u8> = std.bytes.of_str(diff)
+    assert merge_particles_json(db.view_of(), mut re)
+    assert re.len() == 17u64
+    assert !re[ri].enabled && re[ri].custom_tint == 0x0011_2233u32
+
+    // Malformed / deeply nested JSON rejected atomically without mutating `re`.
+    let bad1: Vec<u8> = std.bytes.of_str("{\"rain\":{\"enabled\":true}, BROKEN")
+    assert !merge_particles_json(bad1.view_of(), mut re)
+    assert !re[ri].enabled
+    let bad2: Vec<u8> = std.bytes.of_str("{\"x\":{\"u\":[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]}}")
+    assert !merge_particles_json(bad2.view_of(), mut re)
+}
+
+test "texture_util_boost_desaturate_split_merge_and_ripple" {
+    let px: Vec<u8> = [10u8, 50u8, 200u8, 60u8, 0u8, 0u8, 0u8, 0u8]
+    let m: u32 = boost_alpha_rgba(mut px)
+    assert m == 4u32 // 255 / 60 = 4
+    assert px[3u64] == 240u8 && px[7u64] == 0u8
+    desaturate_rgba(mut px)
+    assert px[0u64] == 200u8 && px[1u64] == 200u8 && px[2u64] == 200u8 && px[3u64] == 240u8
+
+    // 4x4 sheet, 2 columns -> 2x2 tiles, 2 rows = 4 tiles.
+    let sheet: Vec<u8> = Vec.filled<u8>(4u64 * 4u64 * 4u64, 0u8)
+    // Tile 0 (col 0, row 0) top-left (0,0) = red a=100 -> flips to (1,1) in 2x2 output.
+    sheet[0u64] = 255u8; sheet[3u64] = 100u8
+    // Tile 1 (col 0, row 1) top-left (0,2) = green a=200 -> flips to (1,1), beats a=100 on merge!
+    let t1o: u64 = (2u64 * 4u64 + 0u64) * 4u64
+    sheet[t1o + 1u64] = 255u8; sheet[t1o + 3u64] = 200u8
+    // Tile 2 (col 1, row 0) top-left (2,0) = blue a=50 -> loses to a=200 on merge!
+    let t2o: u64 = (0u64 * 4u64 + 2u64) * 4u64
+    sheet[t2o + 2u64] = 255u8; sheet[t2o + 3u64] = 50u8
+
+    let .Some((sz0, s0)) = extract_sheet_sprite(4u32, 4u32, sheet.view_of(), 0u32, 2u32) else { assert false; return }
+    assert sz0 == 2u32
+    assert s0[12u64] == 255u8 && s0[15u64] == 100u8
+
+    let .Some((szm, sm)) = merge_sheet_sprites_highest_alpha(4u32, 4u32, sheet.view_of(), 0u32, 3u32, 2u32) else { assert false; return }
+    assert szm == 2u32
+    assert sm[12u64] == 0u8 && sm[13u64] == 255u8 && sm[15u64] == 200u8
+
+    // Bresenham ripples across 0..7 are non-empty and bounded.
+    let f: u32 = 0u32
+    while f < 8u32 {
+        let (rsz, rpx) = generate_ripple_rgba(f, 16u32)
+        assert rsz == 16u32 && rpx.len() == 1024u64
+        let lit: u32 = 0u32
+        let k: u64 = 0u64
+        while k < 256u64 {
+            if rpx[k * 4u64 + 3u64] == 255u8 { lit += 1u32 }
+            k += 1u64
+        }
+        assert lit >= 4u32
+        f += 1u32
+    }
+    assert resolve_ripple_resolution(true, 32u32, 16i32) == 32u32
+    assert resolve_ripple_resolution(true, 512u32, 16i32) == 256u32
+    assert resolve_ripple_resolution(false, 32u32, 2i32) == 4u32
+}
+
+test "atlas_two_zone_packer_fits_512_fog_plus_sprites" {
+    let b: AtlasBuilder = AtlasBuilder.new()
+    let big: Vec<u8> = Vec.filled<u8>(512u64 * 512u64 * 4u64, 128u8)
+    let .Some(s_big) = b.pack_rgba(prim.id_hash_full("particlerain:fog_dithered"), 512u32, 512u32, big.view_of()) else { assert false; return }
+    assert b.uvs[s_big.to_u64()].u0 == 0.0f32 && approx_eq(b.uvs[s_big.to_u64()].u1, 0.5f32, 0.0001f32)
+    let tile: Vec<u8> = Vec.filled<u8>(32u64 * 32u64 * 4u64, 255u8)
+    let i: u32 = 0u32
+    while i < 40u32 {
+        assert b.pack_rgba(prim.id_hash_full("particlerain:t_${i}"), 32u32, 32u32, tile.view_of()).is_some()
+        i += 1u32
+    }
+}
+
+test "voxel_face_sampling_and_tints_and_fading" {
+    let slab: [f32; 6] = [0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.5f32, 1.0f32]
+    let .Some((ux, uy, uz)) = sample_block_face_local(slab, 1u64, 0.0f32, .Up, 0.25f32, 0.75f32) else { assert false; return }
+    assert approx_eq(ux, 0.75f32, 0.001f32) && approx_eq(uy, 0.51f32, 0.001f32) && approx_eq(uz, 0.25f32, 0.001f32)
+    // Waterlogged slab uses fluid height 8/9 > 0.5.
+    let .Some((_, wy, _)) = sample_block_face_local(slab, 1u64, 8.0f32 / 9.0f32, .Up, 0.5f32, 0.5f32) else { assert false; return }
+    assert approx_eq(wy, 8.0f32 / 9.0f32 + 0.01f32, 0.001f32)
+    // Side hit above slab misses.
+    assert sample_block_face_local(slab, 1u64, 0.0f32, .South, 0.5f32, 0.8f32).is_none()
+    let .Some((sx, sy, sz)) = sample_block_face_local(slab, 1u64, 0.0f32, .North, 0.3f32, 0.2f32) else { assert false; return }
+    assert approx_eq(sx, 0.3f32, 0.001f32) && approx_eq(sy, 0.2f32, 0.001f32) && approx_eq(sz, -0.01f32, 0.001f32)
+
+    // Water tint disabled with shaderpack.
+    let (sr, sg, sb) = compute_tint_rgb(.Water, 0u32, 0x003F_76E4u32, 0u32, 0.6f32, 1.0f32, true, true, 1.0f32)
+    assert sr == 1.0f32 && sg == 1.0f32 && sb == 1.0f32
+    // Fog tint brighter when clear (0.9) than raining (0.7).
+    let (fr0, _, _) = compute_tint_rgb(.Fog, 0u32, 0u32, 0u32, 0.0f32, 0.0f32, false, false, 1.0f32)
+    let (fr1, _, _) = compute_tint_rgb(.Fog, 0u32, 0u32, 0u32, 0.0f32, 1.0f32, false, false, 1.0f32)
+    assert fr0 > fr1
+
+    // Distance fade: full inside 2/3, 0 at render_dist.
+    let a_near: f32 = compute_fade_alpha(.Distance, .CopyCamera, .Always, 1i32, 100i32, 1.0f32, 5.0f32, 15.0f32, 5.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let a_far: f32 = compute_fade_alpha(.Distance, .CopyCamera, .Always, 1i32, 100i32, 1.0f32, 15.0f32, 15.0f32, 15.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    assert approx_eq(a_near, 1.0f32, 0.001f32) && approx_eq(a_far, 0.0f32, 0.001f32)
+    // Safe on lifetime = 1.
+    let _a1: f32 = compute_fade_alpha(.InAndOut, .CopyCamera, .Always, 1i32, 1i32, 1.0f32, 1.0f32, 16.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    // Distance scaling FOV lock when distance_scaling == 1.0.
+    let ds70: f32 = compute_distance_size(0.4f32, 10.0f32, 1.0f32, 70.0f32)
+    let ds35: f32 = compute_distance_size(0.4f32, 10.0f32, 1.0f32, 35.0f32)
+    let ds110: f32 = compute_distance_size(0.4f32, 10.0f32, 1.0f32, 110.0f32)
+    assert approx_eq(ds35, ds70 * 0.5f32, 0.001f32)
+    assert approx_eq(ds110, ds70, 0.001f32)
+}
+
+test "velocity_quad_basis_collision_bounce_and_sound_selection" {
+    // Pure vertical falling rain (no wind) stays finite and orthonormal.
+    let (r, u) = velocity_quad_basis(math.v3(0.0f32, -1.0f32, 0.0f32), math.v3(0.0f32, 0.0f32, 5.0f32))
+    assert approx_eq(u.y, -1.0f32, 0.001f32)
+    assert approx_eq(r.x * r.x + r.y * r.y + r.z * r.z, 1.0f32, 0.001f32)
+    // Angled rain aligns `u` with normalized velocity.
+    let (r2, u2) = velocity_quad_basis(math.v3(-0.6f32, -0.8f32, 0.0f32), math.v3(0.0f32, 0.0f32, 5.0f32))
+    assert approx_eq(u2.x, -0.6f32, 0.001f32) && approx_eq(u2.y, -0.8f32, 0.001f32)
+    assert approx_eq(r2.x * u2.x + r2.y * u2.y + r2.z * u2.z, 0.0f32, 0.001f32)
+
+    // Bounce + maxEdgeBounces = 3.
+    let p: WeatherParticle = weather_particle_empty()
+    p.bounciness = 0.15f32
+    p.speed = 1.0f32
+    apply_particle_collision(mut p, true, false, 0.0f32, 1.0f32, 0.0f32)
+    assert !p.do_col_anim && p.yd == 0.0f64
+    apply_particle_collision(mut p, false, false, 1.0f32, 0.0f32, 0.0f32)
+    apply_particle_collision(mut p, false, false, 1.0f32, 0.0f32, 0.0f32)
+    apply_particle_collision(mut p, false, false, 1.0f32, 0.0f32, 0.0f32)
+    assert !p.do_col_anim && p.edge_bounces == 3u8 && p.yd > 0.0f64
+    apply_particle_collision(mut p, false, false, 1.0f32, 0.0f32, 0.0f32)
+    assert p.do_col_anim
+
+    // Sound selection: snow, sandstorm (overworld & temp > 0.25 only), height limit.
+    let kh: KnownHashes = KnownHashes.new()
+    let sc: SoundOptions = SoundOptions { rain_volume: 0.2f32, snow_volume: 0.1f32, wind_volume: 0.15f32 }
+    assert select_weather_sound(kh, sc, .Snow, true, 0.0f32, false, false, false) == .Some((kh.snd_snow, 0.1f32, 1.0f32, 1u8))
+    assert select_weather_sound(kh, sc, .Snow, true, 0.0f32, true, false, false) == .Some((kh.snd_snow_above, 0.1f32, 0.5f32, 1u8))
+    assert select_weather_sound(kh, sc, .None, true, 2.0f32, false, false, false) == .Some((kh.snd_sandstorm, 0.15f32, 1.0f32, 2u8))
+    assert select_weather_sound(kh, sc, .None, false, 2.0f32, false, false, false).is_none() // not overworld
+    assert select_weather_sound(kh, sc, .None, true, 0.1f32, false, false, false).is_none() // frozen desert
+    assert select_weather_sound(kh, sc, .Snow, true, 0.0f32, false, true, false).is_none() // above cloud limit
+    assert select_weather_sound(kh, sc, .Rain, true, 0.8f32, false, false, false).is_none() // gated until GAP-PR-01
+    assert select_weather_sound(kh, sc, .Rain, true, 0.8f32, false, false, true) == .Some((kh.snd_rain, 0.2f32, 1.0f32, 3u8))
+
+    // Command parsing.
+    assert parse_client_command("/particlerain") == .OpenConfig
+    assert parse_client_command("particlerain debug") == .Debug
+    assert parse_client_command("/particlerain biometags") == .BiomeTags
+    assert parse_client_command("/particlerain nope") == .Help
+    assert parse_client_command("/particlerain2") == .Ignore
+    assert parse_client_command("/weather rain") == .Ignore
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_spawn_and_pack(
+    mut pool: ParticlePool,
+    atlas: SpriteAtlas,
+    kh: KnownHashes,
+    data: ParticleData,
+    wind: WindOptions,
+    env: TickEnv,
+    cam: marrow.CameraPose,
+    mut rng: JavaRandom,
+) -> u64 {
+    let _ok: bool = pool.spawn(
+        100i32, 0u16, data, .Custom, .Up,
+        0.0f64, 68.0f64, 5.0f64, 0.6f32, 0.8f32, 1.0f32,
+        0.8f32, 0u8, 15u8, 0u16, wind, env, mut rng,
+    )
+    pool.slots[0u64].alpha = 0.8f32
+    pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv { dim: 0i32, sky_factor: 1.0f32 }, 32.0f32)
+}
+
+test "hot_path_zero_heap_allocs_spawn_and_vfx_pack" {
+    let pool: ParticlePool = ParticlePool.new()
+    let atlas: SpriteAtlas = SpriteAtlas.empty()
+    let kh: KnownHashes = KnownHashes.new()
+    let data: ParticleData = default_pack_particles()[0u64]
+    let cfg: ConfigData = ConfigData.defaults()
+    let env: TickEnv = TickEnv {
+        dim: 0i32, game_time: 100i64, min_y: -64i32, max_y: 319i32,
+        rain: 1.0f32, thunder: 0.0f32, is_thundering: false,
+        cam_x: 0.0f64, cam_y: 65.0f64, cam_z: 0.0f64,
+        cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64,
+        fov_deg: 70.0f32, cloud_height: 192i32, shaders_active: false, weather_radius: 10i32,
+    }
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    cam.y = 65.0f64
+    let rng: JavaRandom = JavaRandom.from_seed(7u64)
+    let q: u64 = budget_spawn_and_pack(mut pool, atlas, kh, data, cfg.wind, env, cam, mut rng)
+    assert q == 1u64
+}

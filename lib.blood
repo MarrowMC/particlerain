@@ -1,0 +1,21 @@
+namespace particlerain
+
+// Unofficial Marrow port of PigCart/particle-rain (v4.0.5, MIT) in Blood
+// for standalone vanilla Minecraft 26.4.1.
+//
+// Pure client-side (`side: .Client`) weather particle, fog, ripple, streak,
+// sandstorm, and weather-audio mod. Zero `CAP_WORLD_WRITE`.
+// Not made by, endorsed by, or affiliated with PigCart or upstream contributors.
+
+/// Marrow mod ID and Blood package name.
+pub const MOD_ID: str = "particlerain"
+/// Minecraft resource namespace (matches upstream `ParticleRain.MOD_ID`).
+pub const RESOURCE_NS: str = "particlerain"
+/// Port package version.
+pub const MOD_VERSION: str = "0.0.1"
+/// Pinned upstream Particle Rain release tag.
+pub const UPSTREAM_VERSION: str = "4.0.5"
+/// Pinned upstream Particle Rain commit SHA on `main`.
+pub const UPSTREAM_COMMIT: str = "d0fc2ff207593b6675ce757510f8e2dec5aed4ed"
+/// Upstream `ConfigData.configVersion` (`8` in `v4.0.5`).
+pub const CONFIG_VERSION: u8 = 8u8

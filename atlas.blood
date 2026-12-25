@@ -1,0 +1,698 @@
+namespace particlerain
+
+// Dynamic 1024x1024 RGBA8 particle sprite atlas (upstream `TextureUtil` + `SpriteLoaderMixin`).
+//
+// Reads live textures from the active client `ResourceManager` (`DATA_DOMAIN_CLIENT`)
+// with zero bundled Mojang art:
+//   - `minecraft:textures/environment/rain.png` -> `boost_alpha`, optional `desaturate`
+//     (when `compat.water_tint`), split into `particlerain:rain_0..15` (2 cols, XY-flipped)
+//     and merged by highest alpha into `particlerain:heavy_rain_0..3` (4 each).
+//   - `minecraft:textures/environment/snow.png` -> `boost_alpha`, split into
+//     `particlerain:snow_0..15` and merged into `particlerain:heavy_snow_0..3`.
+//   - `minecraft:textures/particle/big_smoke_0.png` -> width sets ripple resolution
+//     when `compat.ripple_use_pack_res` (clamped `<= 256`), else `compat.ripple_res` (`4..=256`).
+//   - `particlerain:ripple_0..7` -> procedural Bresenham circles (`TextureUtil.generateRipple`).
+//   - `minecraft:textures/particle/splash_0..3.png` -> desaturated `particlerain:splash_0..3`
+//     when `compat.water_tint`.
+//   - `particlerain:textures/particle/{fog_dithered,fog_translucent,horizontal_fog,
+//     new_custom_particle,streak}.png`, `minecraft:textures/particle/generic_0..2.png`,
+//     `minecraft:textures/block/dead_bush.png`, and any extra `spriteLocations` referenced
+//     by loaded `ParticleData` entries.
+//
+// Layout: `1024x1024` with a two-zone shelf packer:
+//   - Slot `(0, 0..512, 512)` reserved for the first `512x512` sprite (`fog_dithered`).
+//   - Zone A (right of `fog_dithered`): `x in [514, 1024), y in [0, 512)`.
+//   - Zone B (bottom half): `x in [0, 1024), y in [514, 1024)`.
+//   - 1 px transparent padding between sprites prevents UV bleed under `NEAREST`.
+
+/// Square atlas side length in texels (`1024`, 4 MiB RGBA8, `<= GPU_TEX_MAX_DIM`).
+pub const ATLAS_SIZE: u32 = 1024u32
+/// Maximum sprite slots stored in one `SpriteAtlas`.
+pub const MAX_ATLAS_SPRITES: u64 = 512u64
+/// Maximum single-sprite dimension accepted into the atlas.
+pub const MAX_SPRITE_DIM: u32 = 512u32
+/// Maximum PNG file bytes read from `DATA_DOMAIN_CLIENT`.
+pub const MAX_PNG_BYTES: u64 = 524_288u64
+/// Maximum stack depth probed when reading the highest-precedence client resource.
+priv const MAX_RES_STACK_PROBE: u32 = 16u32
+/// Sentinel slot index indicating a missing sprite (falls back to slot `0`).
+pub const NO_SPRITE_SLOT: u16 = 0xFFFFu16
+
+/// Normalized UV rectangle inside the `1024x1024` atlas.
+@derive(Copy, Eq)
+pub struct SpriteUv {
+    /// Left U (`0.0..=1.0`).
+    pub u0: f32
+    /// Top V (`0.0..=1.0`).
+    pub v0: f32
+    /// Right U (`0.0..=1.0`).
+    pub u1: f32
+    /// Bottom V (`0.0..=1.0`).
+    pub v1: f32
+}
+
+/// Metadata table for the currently uploaded `1024x1024` particle sprite atlas.
+pub struct SpriteAtlas {
+    /// UV rectangle for every packed sprite slot (`0` is a 1x1 white fallback pixel).
+    pub uvs: Vec<SpriteUv>
+    /// `xxh64("ns:path", 0)` parallel to `uvs` (`0` for unnamed fallback slot).
+    pub hashes: Vec<u64>
+    /// Resolved `minecraft:block/dead_bush` slot (`NO_SPRITE_SLOT` when absent).
+    pub dead_bush_slot: u16
+    /// Resolved procedural ripple texture resolution (`4..=256`).
+    pub ripple_res: u32
+    /// `true` when vanilla `rain.png` and `snow.png` were loaded from `DATA_DOMAIN_CLIENT`.
+    pub loaded_weather_sheets: bool
+    /// Number of sprites loaded from `DATA_DOMAIN_CLIENT` PNGs (plus generated sheets).
+    pub loaded_count: u32
+}
+
+/// Creates a minimal metadata-only `SpriteAtlas` with a single full-white slot `0`.
+pub fn SpriteAtlas.empty() -> SpriteAtlas {
+    let inv: f32 = 1.0f32 / ATLAS_SIZE.to_f32()
+    SpriteAtlas {
+        uvs: [SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: inv, v1: inv }]
+        hashes: [0u64]
+        dead_bush_slot: NO_SPRITE_SLOT
+        ripple_res: 16u32
+        loaded_weather_sheets: false
+        loaded_count: 0u32
+    }
+}
+
+/// Returns the UV rectangle for `slot` (falls back to slot `0` when out of bounds).
+@budget(max_heap_allocs: 0)
+pub fn SpriteAtlas.uv_of(a: SpriteAtlas, slot: u16) -> SpriteUv {
+    let idx: u64 = slot.to_u64()
+    if idx < a.uvs.len() {
+        a.uvs[idx]
+    } else if a.uvs.len() > 0u64 {
+        a.uvs[0u64]
+    } else {
+        SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32 }
+    }
+}
+
+/// Looks up a packed sprite slot by `xxh64("ns:path", 0)`.
+@budget(max_heap_allocs: 0)
+pub fn SpriteAtlas.find_slot(a: SpriteAtlas, id_hash: u64) -> Option<u16> {
+    if id_hash == 0u64 { return .None }
+    let i: u64 = 0u64
+    while i < a.hashes.len() {
+        if a.hashes[i] == id_hash {
+            return .Some(i.to_u16())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Resolves `sprite_slots` on every `ParticleData` in `particles` against `atlas`.
+pub fn bind_particle_sprites(atlas: SpriteAtlas, mut particles: Vec<ParticleData>) {
+    let fallback_h: u64 = prim.id_hash_full("particlerain:new_custom_particle")
+    let fallback_slot: u16 = atlas.find_slot(fallback_h) ?? 0u16
+    let i: u64 = 0u64
+    while i < particles.len() {
+        particles[i].sprite_slots.clear()
+        let j: u64 = 0u64
+        while j < particles[i].sprite_locations.len() {
+            let slot: u16 = match normalize_identifier(particles[i].sprite_locations[j]) {
+                .Some(norm) => atlas.find_slot(prim.id_hash_full(norm)) ?? fallback_slot,
+                .None => fallback_slot,
+            }
+            particles[i].sprite_slots.push(slot)
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Upstream `TextureUtil` pixel operations (RGBA8 byte order: R, G, B, A)
+// ---------------------------------------------------------------------------
+
+/// Upstream `TextureUtil.boostAlpha`: finds `highest_alpha`, and if `255 / highest_alpha > 1`,
+/// multiplies every pixel's alpha by that integer factor. Returns the applied multiplier (`1` = unchanged).
+@budget(max_heap_allocs: 0)
+pub fn boost_alpha_rgba(mut rgba: [u8]) -> u32 {
+    let n: u64 = rgba.len() / 4u64
+    let highest: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let a: u32 = rgba[i * 4u64 + 3u64].to_u32()
+        if a > highest { highest = a }
+        i += 1u64
+    }
+    if highest == 0u32 || highest >= 255u32 {
+        return 1u32
+    }
+    let mult: u32 = 255u32 / highest
+    if mult <= 1u32 {
+        return 1u32
+    }
+    let j: u64 = 0u64
+    while j < n {
+        let off: u64 = j * 4u64 + 3u64
+        let na: u32 = rgba[off].to_u32() * mult
+        rgba[off] = (if na > 255u32 { 255u32 } else { na }).to_u8()
+        j += 1u64
+    }
+    mult
+}
+
+/// Upstream `TextureUtil.desaturate`: sets `R = G = B = max(R, G, B)`, preserving `A`.
+@budget(max_heap_allocs: 0)
+pub fn desaturate_rgba(mut rgba: [u8]) {
+    let n: u64 = rgba.len() / 4u64
+    let i: u64 = 0u64
+    while i < n {
+        let off: u64 = i * 4u64
+        let r: u8 = rgba[off]
+        let g: u8 = rgba[off + 1u64]
+        let b: u8 = rgba[off + 2u64]
+        let rg: u8 = if r > g { r } else { g }
+        let gray: u8 = if rg > b { rg } else { b }
+        rgba[off] = gray
+        rgba[off + 1u64] = gray
+        rgba[off + 2u64] = gray
+        i += 1u64
+    }
+}
+
+/// Upstream `TextureUtil.getSpriteFromSheet`: splits tile `index` from a `columns`-column
+/// sprite sheet (`size = sheet_w / columns`, `rows = sheet_h / size`, column-major),
+/// flipping both X and Y (`swapX = true, swapY = true`). Returns `(size, rgba)` or `.None` if OOB.
+pub fn extract_sheet_sprite(
+    sheet_w: u32,
+    sheet_h: u32,
+    sheet_rgba: [u8],
+    index: u32,
+    columns: u32,
+) -> Option<(u32, Vec<u8>)> {
+    if columns == 0u32 || sheet_w < columns { return .None }
+    let size: u32 = sheet_w / columns
+    if size == 0u32 || sheet_h < size { return .None }
+    let rows: u32 = sheet_h / size
+    let max_tiles: u32 = rows * columns
+    if max_tiles == 0u32 { return .None }
+    if sheet_rgba.len() < sheet_w.to_u64() * sheet_h.to_u64() * 4u64 { return .None }
+    // Wrap safely if a resource pack ships a shorter sheet than 1:4.
+    let tile: u32 = index % max_tiles
+    let row: u32 = tile % rows
+    let col: u32 = tile / rows
+    let sx0: u32 = size * col
+    let sy0: u32 = size * row
+    let out: Vec<u8> = Vec.filled<u8>(size.to_u64() * size.to_u64() * 4u64, 0u8)
+    let y: u32 = 0u32
+    while y < size {
+        let dy: u32 = size - 1u32 - y
+        let x: u32 = 0u32
+        while x < size {
+            let dx: u32 = size - 1u32 - x
+            let so: u64 = ((sy0 + y).to_u64() * sheet_w.to_u64() + (sx0 + x).to_u64()) * 4u64
+            let doff: u64 = (dy.to_u64() * size.to_u64() + dx.to_u64()) * 4u64
+            out[doff] = sheet_rgba[so]
+            out[doff + 1u64] = sheet_rgba[so + 1u64]
+            out[doff + 2u64] = sheet_rgba[so + 2u64]
+            out[doff + 3u64] = sheet_rgba[so + 3u64]
+            x += 1u32
+        }
+        y += 1u32
+    }
+    .Some((size, move out))
+}
+
+/// Upstream `TextureUtil.mergeSpritesFromSheet`: merges `count` tiles starting at `start_index`
+/// into one `size x size` sprite keeping the pixel with the highest alpha (XY-flipped).
+/// (Fixes upstream's `copyRectHighestAlpha` typo that compared against `source` instead of `target`.)
+pub fn merge_sheet_sprites_highest_alpha(
+    sheet_w: u32,
+    sheet_h: u32,
+    sheet_rgba: [u8],
+    start_index: u32,
+    count: u32,
+    columns: u32,
+) -> Option<(u32, Vec<u8>)> {
+    if columns == 0u32 || count == 0u32 || sheet_w < columns { return .None }
+    let size: u32 = sheet_w / columns
+    if size == 0u32 || sheet_h < size { return .None }
+    let rows: u32 = sheet_h / size
+    let max_tiles: u32 = rows * columns
+    if max_tiles == 0u32 { return .None }
+    if sheet_rgba.len() < sheet_w.to_u64() * sheet_h.to_u64() * 4u64 { return .None }
+    let out: Vec<u8> = Vec.filled<u8>(size.to_u64() * size.to_u64() * 4u64, 0u8)
+    let k: u32 = 0u32
+    while k < count {
+        let tile: u32 = (start_index + k) % max_tiles
+        let row: u32 = tile % rows
+        let col: u32 = tile / rows
+        let sx0: u32 = size * col
+        let sy0: u32 = size * row
+        let y: u32 = 0u32
+        while y < size {
+            let dy: u32 = size - 1u32 - y
+            let x: u32 = 0u32
+            while x < size {
+                let dx: u32 = size - 1u32 - x
+                let so: u64 = ((sy0 + y).to_u64() * sheet_w.to_u64() + (sx0 + x).to_u64()) * 4u64
+                let doff: u64 = (dy.to_u64() * size.to_u64() + dx.to_u64()) * 4u64
+                let sa: u8 = sheet_rgba[so + 3u64]
+                if sa > out[doff + 3u64] {
+                    out[doff] = sheet_rgba[so]
+                    out[doff + 1u64] = sheet_rgba[so + 1u64]
+                    out[doff + 2u64] = sheet_rgba[so + 2u64]
+                    out[doff + 3u64] = sa
+                }
+                x += 1u32
+            }
+            y += 1u32
+        }
+        k += 1u32
+    }
+    .Some((size, move out))
+}
+
+@budget(max_heap_allocs: 0)
+priv fn set_white_px(mut img: [u8], size: i32, x: i32, y: i32) {
+    if x < 0i32 || y < 0i32 || x >= size || y >= size { return }
+    let off: u64 = (y.to_u64() * size.to_u64() + x.to_u64()) * 4u64
+    img[off] = 255u8
+    img[off + 1u64] = 255u8
+    img[off + 2u64] = 255u8
+    img[off + 3u64] = 255u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn draw_circle_octants(mut img: [u8], size: i32, xc: i32, yc: i32, x: i32, y: i32) {
+    set_white_px(mut img, size, xc + x, yc + y)
+    set_white_px(mut img, size, xc - x, yc + y)
+    set_white_px(mut img, size, xc + x, yc - y)
+    set_white_px(mut img, size, xc - x, yc - y)
+    set_white_px(mut img, size, xc + y, yc + x)
+    set_white_px(mut img, size, xc - y, yc + x)
+    set_white_px(mut img, size, xc + y, yc - x)
+    set_white_px(mut img, size, xc - y, yc - x)
+}
+
+/// Upstream `TextureUtil.generateRipple`: generates frame `frame` (`0..=7`) of a white
+/// Bresenham circle inside a `size x size` transparent RGBA8 image (`size` clamped `4..=256`).
+pub fn generate_ripple_rgba(frame: u32, raw_size: u32) -> (u32, Vec<u8>) {
+    let size: u32 = if raw_size < 4u32 { 4u32 } else if raw_size > 256u32 { 256u32 } else { raw_size }
+    let img: Vec<u8> = Vec.filled<u8>(size.to_u64() * size.to_u64() * 4u64, 0u8)
+    let half: f32 = size.to_f32() * 0.5f32
+    let raw_r: f32 = (half / 8.0f32) * (frame + 1u32).to_f32()
+    let max_r: f32 = if half - 1.0f32 < 1.0f32 { 1.0f32 } else { half - 1.0f32 }
+    let radius: i32 = math.clamp_f32(raw_r, 1.0f32, max_r).to_i32()
+    let si: i32 = size.to_i32()
+    let cx: i32 = si / 2i32
+    let cy: i32 = si / 2i32
+    let x: i32 = 0i32
+    let y: i32 = radius
+    let d: i32 = 3i32 - 2i32 * radius
+    draw_circle_octants(mut img, si, cx, cy, x, y)
+    while y >= x {
+        if d > 0i32 {
+            y -= 1i32
+            d = d + 4i32 * (x - y) + 10i32
+        } else {
+            d = d + 4i32 * x + 6i32
+        }
+        x += 1i32
+        draw_circle_octants(mut img, si, cx, cy, x, y)
+    }
+    (size, move img)
+}
+
+/// Resolves ripple sprite resolution matching `TextureUtil.getRippleResolution`.
+@budget(max_heap_allocs: 0)
+pub fn resolve_ripple_resolution(use_pack_res: bool, pack_big_smoke_w: u32, cfg_res: i32) -> u32 {
+    if use_pack_res && pack_big_smoke_w >= 4u32 {
+        if pack_big_smoke_w < 256u32 { pack_big_smoke_w } else { 256u32 }
+    } else {
+        clamp_i32(cfg_res, 4i32, 256i32).to_u32()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Two-zone shelf packer (`1024x1024`)
+// ---------------------------------------------------------------------------
+
+priv struct ShelfZone {
+    pub x0: u32
+    pub y0: u32
+    pub x1: u32
+    pub y1: u32
+    pub cx: u32
+    pub cy: u32
+    pub row_h: u32
+}
+
+priv fn ShelfZone.new(x0: u32, y0: u32, x1: u32, y1: u32) -> ShelfZone {
+    ShelfZone { x0: x0, y0: y0, x1: x1, y1: y1, cx: x0, cy: y0, row_h: 0u32 }
+}
+
+priv fn ShelfZone.alloc(mut z: ShelfZone, w: u32, h: u32) -> Option<(u32, u32)> {
+    let pad: u32 = 1u32
+    if w > z.x1 - z.x0 || h > z.y1 - z.y0 {
+        return .None
+    }
+    if z.cx + w > z.x1 {
+        z.cx = z.x0
+        z.cy = z.cy + z.row_h + pad
+        z.row_h = 0u32
+    }
+    if z.cy + h > z.y1 {
+        return .None
+    }
+    let px: u32 = z.cx
+    let py: u32 = z.cy
+    z.cx = z.cx + w + pad
+    if h > z.row_h { z.row_h = h }
+    .Some((px, py))
+}
+
+/// Incremental builder for a `1024x1024` RGBA8 `SpriteAtlas`.
+pub struct AtlasBuilder {
+    /// Tightly packed `1024 * 1024 * 4` RGBA8 pixel buffer.
+    pub pixels: Vec<u8>
+    /// Packed UV rectangles.
+    pub uvs: Vec<SpriteUv>
+    /// Packed sprite `xxh64` hashes.
+    pub hashes: Vec<u64>
+    priv big_used: bool
+    priv zone_a: ShelfZone
+    priv zone_b: ShelfZone
+}
+
+/// Creates a new `AtlasBuilder` with slot `0` initialized to a 2x2 opaque white pixel.
+pub fn AtlasBuilder.new() -> AtlasBuilder {
+    let total: u64 = ATLAS_SIZE.to_u64() * ATLAS_SIZE.to_u64() * 4u64
+    let b: AtlasBuilder = AtlasBuilder {
+        pixels: Vec.filled<u8>(total, 0u8)
+        uvs: Vec.new<SpriteUv>()
+        hashes: Vec.new<u64>()
+        big_used: false
+        zone_a: ShelfZone.new(514u32, 0u32, ATLAS_SIZE, 512u32)
+        zone_b: ShelfZone.new(0u32, 514u32, ATLAS_SIZE, ATLAS_SIZE)
+    }
+    let white: [u8; 16] = [
+        255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+        255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8,
+    ]
+    let _s0: Option<u16> = b.pack_rgba(0u64, 2u32, 2u32, white)
+    b
+}
+
+/// Returns `true` if `id_hash` is already packed.
+pub fn AtlasBuilder.has_hash(b: AtlasBuilder, id_hash: u64) -> bool {
+    if id_hash == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < b.hashes.len() {
+        if b.hashes[i] == id_hash { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Packs a `w x h` RGBA8 sprite into the atlas under `id_hash`, returning its slot index.
+pub fn AtlasBuilder.pack_rgba(mut b: AtlasBuilder, id_hash: u64, w: u32, h: u32, rgba: [u8]) -> Option<u16> {
+    if w == 0u32 || h == 0u32 || w > MAX_SPRITE_DIM || h > MAX_SPRITE_DIM {
+        return .None
+    }
+    if b.uvs.len() >= MAX_ATLAS_SPRITES {
+        return .None
+    }
+    if rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
+        return .None
+    }
+    if id_hash != 0u64 {
+        let i: u64 = 0u64
+        while i < b.hashes.len() {
+            if b.hashes[i] == id_hash {
+                return .Some(i.to_u16())
+            }
+            i += 1u64
+        }
+    }
+    let place: Option<(u32, u32)> = if !b.big_used && (w > 256u32 || h > 256u32) {
+        b.big_used = true
+        .Some((0u32, 0u32))
+    } else if b.zone_a.alloc(w, h) is .Some(p) {
+        .Some(p)
+    } else if b.zone_b.alloc(w, h) is .Some(p2) {
+        .Some(p2)
+    } else if !b.big_used {
+        b.big_used = true
+        .Some((0u32, 0u32))
+    } else {
+        .None
+    }
+    let .Some((dx, dy)) = place else { return .None }
+    let row_bytes: u64 = w.to_u64() * 4u64
+    let y: u32 = 0u32
+    while y < h {
+        let so: u64 = y.to_u64() * row_bytes
+        let doff: u64 = ((dy + y).to_u64() * ATLAS_SIZE.to_u64() + dx.to_u64()) * 4u64
+        let k: u64 = 0u64
+        while k < row_bytes {
+            b.pixels[doff + k] = rgba[so + k]
+            k += 1u64
+        }
+        y += 1u32
+    }
+    let inv: f32 = 1.0f32 / ATLAS_SIZE.to_f32()
+    let slot: u16 = b.uvs.len().to_u16()
+    b.uvs.push(SpriteUv {
+        u0: dx.to_f32() * inv
+        v0: dy.to_f32() * inv
+        u1: (dx + w).to_f32() * inv
+        v1: (dy + h).to_f32() * inv
+    })
+    b.hashes.push(id_hash)
+    .Some(slot)
+}
+
+/// Converts a particle sprite ID (`"ns:path"`) to `"ns:textures/particle/path.png"`.
+pub fn sprite_id_to_png_path(sprite_id: str) -> Option<str> {
+    let .Some(norm) = normalize_identifier(sprite_id) else { return .None }
+    let colon: u64 = try {
+        norm.find(":")?
+    } catch {
+        NotFound { .. } => return .None,
+    }
+    let ns: str = norm[0u64..colon].clone()
+    let path: str = norm[(colon + 1u64)..norm.len()].clone()
+    .Some("${ns}:textures/particle/${path}.png")
+}
+
+/// Reads the highest-precedence layer of `id` from `DATA_DOMAIN_CLIENT`.
+priv fn read_top_resource_bytes(id: str, max_bytes: u64) -> Option<Vec<u8>> needs { marrow.Data } {
+    let top_layer: i32 = -1i32
+    let top_len: u64 = 0u64
+    let layer: u32 = 0u32
+    while layer < MAX_RES_STACK_PROBE {
+        let empty: [u8; 0] = []
+        let total: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, layer, mut empty)
+        if total < 0i64 {
+            break
+        }
+        top_layer = layer.to_i32()
+        top_len = total.to_u64()
+        layer += 1u32
+    }
+    if top_layer < 0i32 || top_len == 0u64 || top_len > max_bytes {
+        return .None
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(top_len, 0u8)
+    let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, id, top_layer.to_u32(), mut buf)
+    if got <= 0i64 || got.to_u64() != top_len {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn read_top_png(id: str) -> Option<image.RgbaImage> needs { marrow.Data } {
+    let .Some(raw) = read_top_resource_bytes(id, MAX_PNG_BYTES) else { return .None }
+    if raw.len() < 24u64 { return .None }
+    try {
+        .Some(image.decode_png_rgba8(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn pack_png_resource(mut b: AtlasBuilder, sprite_id: str, png_id: str, do_desaturate: bool) -> Option<u16> needs { marrow.Data } {
+    let h: u64 = prim.id_hash_full(sprite_id)
+    if b.has_hash(h) {
+        let i: u64 = 0u64
+        while i < b.hashes.len() {
+            if b.hashes[i] == h { return .Some(i.to_u16()) }
+            i += 1u64
+        }
+    }
+    let .Some(img) = read_top_png(png_id) else { return .None }
+    let w: u32 = img.width
+    let hr: u32 = img.height
+    if w == 0u32 || hr == 0u32 || w > MAX_SPRITE_DIM { return .None }
+    // Crop animated vertical strips to frame 0 (`w x w`).
+    let fh: u32 = if hr > w && (hr % w) == 0u32 { w } else { hr }
+    if fh > MAX_SPRITE_DIM { return .None }
+    let px: Vec<u8> = img.pixels
+    if do_desaturate {
+        desaturate_rgba(mut px)
+    }
+    b.pack_rgba(h, w, fh, px.view_of())
+}
+
+/// Builds a fresh `1024x1024` RGBA8 `SpriteAtlas` from `DATA_DOMAIN_CLIENT` and `cfg.compat`.
+/// Returns `(atlas, rgba_pixels)`.
+pub fn build_atlas_from_resources(
+    cfg: ConfigData,
+    particles: [ParticleData],
+) -> (SpriteAtlas, Vec<u8>) needs { marrow.Data, marrow.Core } {
+    let b: AtlasBuilder = AtlasBuilder.new()
+    let loaded: u32 = 0u32
+
+    // 1. Pack `fog_dithered` (512x512) first so it claims the reserved top-left quadrant.
+    if pack_png_resource(mut b, "particlerain:fog_dithered", "particlerain:textures/particle/fog_dithered.png", false).is_some() {
+        loaded += 1u32
+    }
+
+    // 2. Vanilla weather sheets -> rain_0..15, heavy_rain_0..3, snow_0..15, heavy_snow_0..3.
+    let got_rain: bool = false
+    if read_top_png("minecraft:textures/environment/rain.png") is .Some(rimg) {
+        let rpx: Vec<u8> = rimg.pixels
+        let mult: u32 = boost_alpha_rgba(mut rpx)
+        if mult > 1u32 {
+            marrow.Core.log(marrow.LogLevel.Info, "Multiplying rain texture alpha by ${mult}")
+        }
+        if cfg.compat.water_tint {
+            desaturate_rgba(mut rpx)
+        }
+        let i: u32 = 0u32
+        while i < 16u32 {
+            if extract_sheet_sprite(rimg.width, rimg.height, rpx.view_of(), i, 2u32) is .Some((sz, tile)) {
+                let sh: u64 = prim.id_hash_full("particlerain:rain_${i}")
+                if b.pack_rgba(sh, sz, sz, tile.view_of()).is_some() { loaded += 1u32; got_rain = true }
+            }
+            i += 1u32
+        }
+        let hi: u32 = 0u32
+        while hi < 4u32 {
+            if merge_sheet_sprites_highest_alpha(rimg.width, rimg.height, rpx.view_of(), hi * 4u32, 4u32, 2u32) is .Some((sz, tile)) {
+                let sh: u64 = prim.id_hash_full("particlerain:heavy_rain_${hi}")
+                if b.pack_rgba(sh, sz, sz, tile.view_of()).is_some() { loaded += 1u32 }
+            }
+            hi += 1u32
+        }
+    }
+
+    let got_snow: bool = false
+    if read_top_png("minecraft:textures/environment/snow.png") is .Some(simg) {
+        let spx: Vec<u8> = simg.pixels
+        let mult: u32 = boost_alpha_rgba(mut spx)
+        if mult > 1u32 {
+            marrow.Core.log(marrow.LogLevel.Info, "Multiplying snow texture alpha by ${mult}")
+        }
+        let i: u32 = 0u32
+        while i < 16u32 {
+            if extract_sheet_sprite(simg.width, simg.height, spx.view_of(), i, 2u32) is .Some((sz, tile)) {
+                let sh: u64 = prim.id_hash_full("particlerain:snow_${i}")
+                if b.pack_rgba(sh, sz, sz, tile.view_of()).is_some() { loaded += 1u32; got_snow = true }
+            }
+            i += 1u32
+        }
+        let hi: u32 = 0u32
+        while hi < 4u32 {
+            if merge_sheet_sprites_highest_alpha(simg.width, simg.height, spx.view_of(), hi * 4u32, 4u32, 2u32) is .Some((sz, tile)) {
+                let sh: u64 = prim.id_hash_full("particlerain:heavy_snow_${hi}")
+                if b.pack_rgba(sh, sz, sz, tile.view_of()).is_some() { loaded += 1u32 }
+            }
+            hi += 1u32
+        }
+    }
+
+    // 3. Procedural Bresenham ripple_0..7 (resolution from big_smoke_0 when ripple_use_pack_res).
+    let pack_smoke_w: u32 = if cfg.compat.ripple_use_pack_res {
+        match read_top_png("minecraft:textures/particle/big_smoke_0.png") {
+            .Some(sm) => sm.width,
+            .None => 0u32,
+        }
+    } else {
+        0u32
+    }
+    let rip_res: u32 = resolve_ripple_resolution(cfg.compat.ripple_use_pack_res, pack_smoke_w, cfg.compat.ripple_res)
+    let ri: u32 = 0u32
+    while ri < 8u32 {
+        let (rsz, rpx): (u32, Vec<u8>) = generate_ripple_rgba(ri, rip_res)
+        let rh: u64 = prim.id_hash_full("particlerain:ripple_${ri}")
+        if b.pack_rgba(rh, rsz, rsz, rpx.view_of()).is_some() { loaded += 1u32 }
+        ri += 1u32
+    }
+
+    // 4. Desaturated splash_0..3 when water_tint is enabled (matches SpriteLoaderMixin).
+    if cfg.compat.water_tint {
+        let si: u32 = 0u32
+        while si < 4u32 {
+            if pack_png_resource(mut b, "particlerain:splash_${si}", "minecraft:textures/particle/splash_${si}.png", true).is_some() {
+                loaded += 1u32
+            }
+            si += 1u32
+        }
+    }
+
+    // 5. Remaining bundled Particle Rain sprites + default vanilla generic_0..2 + dead_bush.
+    let builtins: [str; 7] = [
+        "particlerain:fog_translucent",
+        "particlerain:horizontal_fog",
+        "particlerain:new_custom_particle",
+        "particlerain:streak",
+        "minecraft:generic_0",
+        "minecraft:generic_1",
+        "minecraft:generic_2",
+    ]
+    let bi: u64 = 0u64
+    while bi < 7u64 {
+        if sprite_id_to_png_path(builtins[bi]) is .Some(pp) {
+            if pack_png_resource(mut b, builtins[bi], pp, false).is_some() {
+                loaded += 1u32
+            }
+        }
+        bi += 1u64
+    }
+
+    let db_slot: u16 = match pack_png_resource(mut b, "minecraft:block/dead_bush", "minecraft:textures/block/dead_bush.png", false) {
+        .Some(s) => { loaded += 1u32; s },
+        .None => NO_SPRITE_SLOT,
+    }
+
+    // 6. Any extra spriteLocations referenced by resource-pack or user-created particles.
+    let pi: u64 = 0u64
+    while pi < particles.len() {
+        let sj: u64 = 0u64
+        while sj < particles[pi].sprite_locations.len() {
+            if normalize_identifier(particles[pi].sprite_locations[sj]) is .Some(norm) {
+                let nh: u64 = prim.id_hash_full(norm)
+                if !b.has_hash(nh) {
+                    if sprite_id_to_png_path(norm) is .Some(pp) {
+                        if pack_png_resource(mut b, norm, pp, false).is_some() {
+                            loaded += 1u32
+                        }
+                    }
+                }
+            }
+            sj += 1u64
+        }
+        pi += 1u64
+    }
+
+    let atlas: SpriteAtlas = SpriteAtlas {
+        uvs: b.uvs
+        hashes: b.hashes
+        dead_bush_slot: db_slot
+        ripple_res: rip_res
+        loaded_weather_sheets: got_rain && got_snow
+        loaded_count: loaded
+    }
+    (move atlas, b.pixels)
+}

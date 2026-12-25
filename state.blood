@@ -1,0 +1,201 @@
+namespace particlerain
+
+// Runtime-anchored mod state using SDK v3 `marrow.StateLease` over an 8-byte
+// `std.Box<LiveState>` wrapper so hook stack frames stay well under the
+// 128 KiB Windows JVM render-thread budget.
+
+/// Complete mutable runtime state for Particle Rain.
+pub struct LiveState {
+    /// Active client configuration (`config/particlerain.bcfg`).
+    pub config: ConfigData
+    /// `true` once `config` has been loaded from `marrow.Save`.
+    pub config_loaded: bool
+    /// Unmodified resource-pack `ParticleData` definitions (for diff-save and reset).
+    pub pack_particles: Vec<ParticleData>
+    /// Active merged `ParticleData` definitions (pack + user customizations).
+    pub particles: Vec<ParticleData>
+    /// Number of `particlerain:particles.json` stack layers loaded from `DATA_DOMAIN_CLIENT`.
+    pub pack_layers_loaded: u32
+    /// `true` when `particles.json` should be reloaded from `DATA_DOMAIN_CLIENT`.
+    pub particles_dirty: bool
+    /// Precomputed `xxh64` hashes.
+    pub known: KnownHashes
+    /// Cached block-state classification and collision shapes.
+    pub block_cache: BlockStateCache
+    /// Cached `BlockAppearance` top-face colors (for `TintType.MAP` working slice).
+    pub app_cache: AppearanceCache
+    /// Cached biome registry names/hashes/tints/climate.
+    pub biome_cache: BiomeCache
+    /// 80-tick `(x, z)` surface-height cache.
+    pub height_cache: HeightCache
+    /// `true` once vanilla `MTAG` tags have been observed.
+    pub tags_ready: bool
+    /// Last observed `Data.data_revision()`.
+    pub last_data_rev: u64
+    /// Spawner counters and weather-change tracker.
+    pub spawner: SpawnerState
+    /// Pre-allocated particle pool and VFX staging buffers.
+    pub pool: ParticlePool
+    /// Dynamic `1024x1024` sprite atlas metadata.
+    pub atlas: SpriteAtlas
+    /// Uploaded GPU texture handle (`0` until uploaded).
+    pub atlas_tex_id: u32
+    /// `true` when `atlas` must be rebuilt from `DATA_DOMAIN_CLIENT` and uploaded.
+    pub atlas_dirty: bool
+    /// `true` if the last `texture_upload_rgba8` failed for the current epoch.
+    pub atlas_upload_failed: bool
+    /// Deterministic PRNG.
+    pub rng: JavaRandom
+    /// `true` while connected to a client world with a local player.
+    pub in_world: bool
+    /// Last active dimension ID.
+    pub last_dim: i32
+    /// Last observed `WorldIdentity.dim_epoch`.
+    pub last_dim_epoch: u64
+    /// Last observed `WorldIdentity.world_epoch`.
+    pub last_world_epoch: u64
+    /// Monotonic client tick counter in the active world.
+    pub world_ticks: u64
+    /// Cached `ui.mc_pause_screen` host flag (exact `Minecraft.isPaused()` awaits `GAP-VIS-01`).
+    pub pause_screen_open: bool
+    /// Cached `ui.high_contrast` host flag.
+    pub high_contrast: bool
+    /// Cached `LightEnv` for `on_world_render_instanced`.
+    pub light_env: LightEnv
+    /// Cached last camera-entity velocity for `RELATIVE_VELOCITY` rendering.
+    pub cam_vx: f64
+    /// Cached camera-entity velocity Y.
+    pub cam_vy: f64
+    /// Cached camera-entity velocity Z.
+    pub cam_vz: f64
+    /// Cached cloud height in blocks (from `Gpu.atmosphere_info`).
+    pub last_cloud_height: i32
+    /// `true` once `particlerain:debug` and `particlerain:biome_tags` are registered.
+    pub debug_entries_registered: bool
+    /// Session-only in-game config screen state.
+    pub config_screen: ConfigScreenState
+}
+
+/// 8-byte `std.hot` anchor holding a heap-boxed `LiveState`.
+pub struct StateAnchor {
+    /// Heap-allocated `LiveState`.
+    pub inner: std.Box<LiveState>
+}
+
+/// Allocates a fresh `LiveState` with upstream `v4.0.5` defaults and pre-sized pools.
+pub fn LiveState.new() -> LiveState {
+    let pack: Vec<ParticleData> = default_pack_particles()
+    let active: Vec<ParticleData> = clone_particle_list(pack.view_of())
+    let atlas: SpriteAtlas = SpriteAtlas.empty()
+    bind_particle_sprites(atlas, mut active)
+    LiveState {
+        config: ConfigData.defaults()
+        config_loaded: false
+        pack_particles: move pack
+        particles: move active
+        pack_layers_loaded: 0u32
+        particles_dirty: true
+        known: KnownHashes.new()
+        block_cache: BlockStateCache.new()
+        app_cache: AppearanceCache.new()
+        biome_cache: BiomeCache.new()
+        height_cache: HeightCache.new()
+        tags_ready: false
+        last_data_rev: 0u64
+        spawner: SpawnerState.new()
+        pool: ParticlePool.new()
+        atlas: move atlas
+        atlas_tex_id: 0u32
+        atlas_dirty: true
+        atlas_upload_failed: false
+        rng: JavaRandom.from_seed(0x5041_5254_5241_494Eu64)
+        in_world: false
+        last_dim: 0i32
+        last_dim_epoch: 0u64
+        last_world_epoch: 0u64
+        world_ticks: 0u64
+        pause_screen_open: false
+        high_contrast: false
+        light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
+        cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64
+        last_cloud_height: 192i32
+        debug_entries_registered: false
+        config_screen: ConfigScreenState.new()
+    }
+}
+
+/// Applies a sanitized `ConfigData`, clearing particles if `particle_amount` changed
+/// and marking the atlas dirty if `water_tint` / `ripple_res` / `ripple_use_pack_res` changed.
+pub fn LiveState.apply_config(mut st: LiveState, move cfg: ConfigData) {
+    let clean: ConfigData = sanitize_config(cfg)
+    let clear_pool: bool = st.config_loaded && clean.perf.particle_amount != st.config.perf.particle_amount
+    let rebuild_atlas: bool = clean.compat.water_tint != st.config.compat.water_tint
+        || clean.compat.ripple_res != st.config.compat.ripple_res
+        || clean.compat.ripple_use_pack_res != st.config.compat.ripple_use_pack_res
+    let ignore_changed: bool = !whitelist_eq(clean.compat.weather_ignore_blocks, st.config.compat.weather_ignore_blocks)
+    st.config = move clean
+    st.config_loaded = true
+    if clear_pool {
+        st.pool.clear()
+    }
+    if rebuild_atlas {
+        st.atlas_dirty = true
+        st.atlas_upload_failed = false
+    }
+    if ignore_changed {
+        st.block_cache.invalidate()
+        st.height_cache.clear()
+    }
+}
+
+/// Clears per-world transient state on disconnect or world swap (keeps config & GPU atlas).
+pub fn LiveState.reset_world(mut st: LiveState, close_ui: bool) {
+    st.pool.clear()
+    st.block_cache.invalidate()
+    st.biome_cache.reset()
+    st.height_cache.clear()
+    st.spawner = SpawnerState.new()
+    st.tags_ready = false
+    st.last_data_rev = 0u64
+    st.in_world = false
+    st.last_dim = 0i32
+    st.last_dim_epoch = 0u64
+    st.last_world_epoch = 0u64
+    st.world_ticks = 0u64
+    st.cam_vx = 0.0f64
+    st.cam_vy = 0.0f64
+    st.cam_vz = 0.0f64
+    if close_ui {
+        st.config_screen.reset()
+    }
+}
+
+/// Creates a new `StateAnchor` boxing a fresh `LiveState`.
+pub fn StateAnchor.new() -> StateAnchor {
+    StateAnchor { inner: std.Box.new<LiveState>(LiveState.new()) }
+}
+
+/// Claims the calling mod's `StateAnchor`, initializing it lazily if missing.
+pub fn claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    marrow.state_claim<StateAnchor>(|| StateAnchor.new())
+}
+
+/// Attempts to claim an already-initialized `StateAnchor` without allocating.
+pub fn try_claim_state() -> Option<marrow.StateLease<StateAnchor>> needs { marrow.Core } {
+    match marrow.state_try_claim<StateAnchor>() {
+        .Ready { lease } => .Some(move lease),
+        .Missing => .None,
+        .Busy => .None,
+    }
+}
+
+/// Releases a previously claimed `StateAnchor` lease.
+@budget(max_heap_allocs: 0)
+pub fn release_state(move lease: marrow.StateLease<StateAnchor>) {
+    marrow.state_release<StateAnchor>(move lease)
+}
+
+/// Drops the anchored `StateAnchor` and clears the mod's state slot handle.
+pub fn drop_state() needs { marrow.Core } {
+    marrow.state_drop<StateAnchor>()
+}

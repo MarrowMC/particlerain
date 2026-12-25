@@ -1,0 +1,773 @@
+namespace particlerain
+
+// Upstream `ParticleData` enums, constants, precomputed `xxh64` hashes, and
+// declarative `MCNT` `TBL_SOUND` registration (4 variable-range weather sounds).
+
+/// `pi` as `f32`.
+pub const PI_F32: f32 = 3.1415927f32
+/// `2 * pi` as `f32`.
+pub const TWO_PI_F32: f32 = 6.2831855f32
+/// `pi / 2` as `f32`.
+pub const HALF_PI_F32: f32 = 1.5707964f32
+/// `pi / 4` as `f32` (matches upstream `CustomParticle.QUARTER_PI`).
+pub const QUARTER_PI_F32: f32 = 0.7853982f32
+/// Degrees-to-radians conversion factor (`f64`).
+pub const DEG_TO_RAD_F64: f64 = 0.017453292519943295f64
+
+/// Vanilla `Level.isRaining()` threshold on `getRainLevel(1.0f)` (`> 0.2`).
+pub const RAIN_LEVEL_THRESHOLD: f32 = 0.2f32
+/// Vanilla `Level.isThundering()` threshold on `getThunderLevel(1.0f)` (`> 0.9`).
+pub const THUNDER_LEVEL_THRESHOLD: f32 = 0.9f32
+/// Vanilla `ClientLevel.animateTick` sample iterations per radius (`16` and `32`).
+pub const ANIMATE_TICK_SAMPLES: u32 = 667u32
+/// Vanilla `Particle.friction` default (`0.98`).
+pub const VANILLA_PARTICLE_FRICTION: f64 = 0.98f64
+/// Vanilla `Particle.tick` gravity scale (`0.04`).
+pub const VANILLA_PARTICLE_GRAVITY_SCALE: f64 = 0.04f64
+/// Vanilla `Particle.tick` horizontal ground damping (`0.7`).
+pub const VANILLA_PARTICLE_GROUND_DAMP: f64 = 0.7f64
+/// Upstream `VersionUtil.getBiomeFogColor` constant on MC `>= 1.21.11` (`0xB9D3FB`).
+pub const UPSTREAM_FOG_COLOR_RGB: u32 = 0x00B9_D3FBu32
+/// Upstream `ParticleSpawner.onWeatherChange` max `afterWeatherTicksLeft` (5 minutes).
+pub const AFTER_WEATHER_MAX_TICKS: i32 = 6000i32
+/// Upstream `ParticleSpawner` height-cache invalidation period in game ticks.
+pub const HEIGHT_CACHE_CLEAR_TICKS: i64 = 80i64
+/// Upstream `ParticleSpawner.spawnAttemptsUntilBlockFXIdle` reset value.
+pub const BLOCK_FX_IDLE_RESET: i32 = 10000i32
+/// Upstream `ParticleSpawner.ticksUntilSkyFXIdle` / `ticksUntilSurfaceFXIdle` reset value.
+pub const SKY_SURFACE_FX_IDLE_RESET: i32 = 100i32
+/// Upstream `CustomParticle.maxEdgeBounces`.
+pub const MAX_EDGE_BOUNCES: u8 = 3u8
+/// Upstream `ClientLevel.tickWeatherEffects` default `Options.weatherRadius` (`3..=10`).
+pub const DEFAULT_WEATHER_RADIUS: i32 = 10i32
+/// Vanilla `ClientLevel.tickWeatherEffects` deterministic seed multiplier.
+pub const WEATHER_TICK_SEED_MULT: u64 = 312_987_231u64
+
+/// Sound event IDs (matches upstream `ParticleRain.onInitializeClient` and `sounds.json`).
+pub const SOUND_SNOW_ID: str = "particlerain:weather.snow"
+/// Above-roof snow weather sound event ID.
+pub const SOUND_SNOW_ABOVE_ID: str = "particlerain:weather.snow.above"
+/// Sandstorm wind weather sound event ID.
+pub const SOUND_SANDSTORM_ID: str = "particlerain:weather.sandstorm"
+/// Above-roof sandstorm wind weather sound event ID.
+pub const SOUND_SANDSTORM_ABOVE_ID: str = "particlerain:weather.sandstorm.above"
+/// Vanilla rain weather sound event ID.
+pub const SOUND_RAIN_ID: str = "minecraft:weather.rain"
+/// Vanilla above-roof rain weather sound event ID.
+pub const SOUND_RAIN_ABOVE_ID: str = "minecraft:weather.rain.above"
+
+/// F3 `DEBUG_SCREEN_ENTRY` ID for live Particle Rain telemetry.
+pub const DEBUG_ENTRY_DEBUG_ID: str = "particlerain:debug"
+/// F3 `DEBUG_SCREEN_ENTRY` ID for current biome tag list.
+pub const DEBUG_ENTRY_BIOME_TAGS_ID: str = "particlerain:biome_tags"
+
+/// Registry identifier for blocks.
+pub const REG_BLOCK: str = "minecraft:block"
+/// Registry identifier for biomes.
+pub const REG_BIOME: str = "minecraft:worldgen/biome"
+/// Common-tags documentation URLs (matches upstream `Whitelist.BlockList` / `BiomeList`).
+pub const BLOCK_TAGS_WIKI_URL: str = "https://wiki.fabricmc.net/community:common_tags#block_tags"
+/// Common biome-tags documentation URL.
+pub const BIOME_TAGS_WIKI_URL: str = "https://wiki.fabricmc.net/community:common_tags#biome_tags"
+
+/// Precipitation bitmask flags stored compactly on `ParticleData` and `WeatherParticle`.
+pub const PRECIP_BIT_NONE: u8 = 1u8 << 0u8
+/// Bit for `Precipitation.Rain`.
+pub const PRECIP_BIT_RAIN: u8 = 1u8 << 1u8
+/// Bit for `Precipitation.Snow`.
+pub const PRECIP_BIT_SNOW: u8 = 1u8 << 2u8
+
+/// Mirror of `net.minecraft.world.level.biome.Biome.Precipitation`.
+@derive(Copy, Eq)
+pub enum Precipitation {
+    /// No precipitation (e.g. desert, savanna, badlands, nether, end).
+    None
+    /// Liquid rain.
+    Rain
+    /// Snow.
+    Snow
+}
+
+/// Mirror of `net.minecraft.server.level.ParticleStatus`.
+@derive(Copy, Eq)
+pub enum ParticleStatus {
+    /// All particles (`0`).
+    All
+    /// Decreased particles (`1`).
+    Decreased
+    /// Minimal particles (`2`).
+    Minimal
+}
+
+/// Upstream `ParticleData.Weather`.
+@derive(Copy, Eq)
+pub enum Weather {
+    /// `rainLevel > 0`.
+    DuringWeather
+    /// `rainLevel > 0 && thunderLevel <= 0`.
+    OnlyDuringNormalWeather
+    /// `thunderLevel > 0 && rainLevel > 0.9`.
+    OnlyDuringStormyWeather
+    /// `afterWeatherTicksLeft > 0`.
+    AfterWeather
+    /// `rainLevel <= 0`.
+    Clear
+    /// Always active.
+    Always
+}
+
+/// Upstream `ParticleData.SpawnPos`.
+@derive(Copy, Eq)
+pub enum SpawnPos {
+    /// Sphere around camera at `perf.particleDistance`.
+    Sky
+    /// Horizontal block faces (via `animateTick`).
+    BlockSides
+    /// Underside of blocks (via `animateTick`).
+    BlockBottom
+    /// Top face of blocks/fluids (via `animateTick`).
+    BlockTop
+    /// World surface within triangular `perf.surfaceRange`.
+    WorldSurface
+}
+
+/// Upstream `ParticleData.RenderType`.
+@derive(Copy, Eq)
+pub enum RenderType {
+    /// Opaque / alpha-cutout particle layer.
+    Opaque
+    /// Translucent particle layer.
+    Translucent
+    /// Translucent, depth-write-disabled blended layer (for overlapping fog).
+    Blended
+}
+
+/// Upstream `ParticleData.TintType`.
+@derive(Copy, Eq)
+pub enum TintType {
+    /// Biome water color lerped toward `0xB9D3FB` by `compat.tintMix`.
+    Water
+    /// `0xB9D3FB` scaled by `0.7 + (1 - rainLevel) * 0.2`.
+    Fog
+    /// Surface block `MapColor` (with `0.8..1.0` variance).
+    Map
+    /// Explicit `customTint` RGB color.
+    Custom
+    /// Untinted (`1, 1, 1`).
+    None
+}
+
+/// Upstream `ParticleData.RotationType`.
+@derive(Copy, Eq)
+pub enum RotationType {
+    /// Copy camera orientation (plus optional Z roll).
+    CopyCamera
+    /// Align quad with particle velocity minus camera-entity velocity.
+    RelativeVelocity
+    /// Align quad with world-space particle velocity.
+    WorldVelocity
+    /// Upright cylinder billboard facing camera around Y.
+    Vertical
+    /// Flat horizontal quad on XZ plane (plus optional 90-degree/roll rotation).
+    Horizontal
+}
+
+/// Upstream `ParticleData.ParticleStyle`.
+@derive(Copy, Eq)
+pub enum ParticleStyle {
+    /// Spawn a registered vanilla/mod `SimpleParticleType` (tracked by wind).
+    Registered
+    /// Render a 3D tumbling block model (`BlockDisplayParticle`).
+    BlockModel
+    /// Custom sprite-quad `CustomParticle` (or `StreakParticle` for `id == "streak"`).
+    Custom
+}
+
+/// Upstream `ParticleData.FadeType`.
+@derive(Copy, Eq)
+pub enum FadeType {
+    /// Linear ramp up to `lifetime / 2`, then down to `0`.
+    InAndOut
+    /// Fade out over the second half of `lifetime`.
+    Out
+    /// Smooth falloff across the outer third of `renderDistance`.
+    Distance
+}
+
+/// Six cardinal block-face directions matching `prim.FACE_*` (`0=D,1=U,2=N,3=S,4=W,5=E`).
+@derive(Copy, Eq)
+pub enum FaceDir {
+    /// `-Y` (`0`).
+    Down
+    /// `+Y` (`1`).
+    Up
+    /// `-Z` (`2`).
+    North
+    /// `+Z` (`3`).
+    South
+    /// `-X` (`4`).
+    West
+    /// `+X` (`5`).
+    East
+}
+
+/// Returns the bitmask bit for `p`.
+@budget(max_heap_allocs: 0)
+pub fn precip_bit(p: Precipitation) -> u8 {
+    match p {
+        .None => PRECIP_BIT_NONE,
+        .Rain => PRECIP_BIT_RAIN,
+        .Snow => PRECIP_BIT_SNOW,
+    }
+}
+
+/// Returns `true` when `mask` contains `p`.
+@budget(max_heap_allocs: 0)
+pub fn precip_mask_has(mask: u8, p: Precipitation) -> bool {
+    (mask & precip_bit(p)) != 0u8
+}
+
+/// Returns the upstream JSON name for `p`.
+@budget(max_heap_allocs: 0)
+pub fn precip_name(p: Precipitation) -> str {
+    match p {
+        .None => "NONE",
+        .Rain => "RAIN",
+        .Snow => "SNOW",
+    }
+}
+
+/// Parses an upstream `Biome.Precipitation` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn precip_from_str(s: str) -> Option<Precipitation> {
+    if s == "NONE" { .Some(.None) }
+    else if s == "RAIN" { .Some(.Rain) }
+    else if s == "SNOW" { .Some(.Snow) }
+    else { .None }
+}
+
+/// Evaluates `ParticleData.Weather.isCurrent`.
+@budget(max_heap_allocs: 0)
+pub fn weather_is_current(w: Weather, rain: f32, thunder: f32, after_weather_ticks: i32) -> bool {
+    match w {
+        .DuringWeather => rain > 0.0f32,
+        .OnlyDuringNormalWeather => rain > 0.0f32 && !(thunder > 0.0f32),
+        .OnlyDuringStormyWeather => thunder > 0.0f32 && rain > 0.9f32,
+        .AfterWeather => after_weather_ticks > 0i32,
+        .Clear => !(rain > 0.0f32),
+        .Always => true,
+    }
+}
+
+/// Evaluates `ParticleData.Weather.getWeatherLevel`.
+@budget(max_heap_allocs: 0)
+pub fn weather_level(w: Weather, rain: f32, thunder: f32) -> f32 {
+    match w {
+        .DuringWeather => math.clamp_f32(rain, 0.0f32, 1.0f32),
+        .OnlyDuringNormalWeather => math.clamp_f32(rain, 0.0f32, 1.0f32),
+        .OnlyDuringStormyWeather => math.clamp_f32(thunder, 0.0f32, 1.0f32),
+        .AfterWeather => 1.0f32,
+        .Clear => 1.0f32,
+        .Always => 1.0f32,
+    }
+}
+
+/// Returns the upstream JSON name for `w`.
+pub fn weather_name(w: Weather) -> str {
+    match w {
+        .DuringWeather => "DURING_WEATHER",
+        .OnlyDuringNormalWeather => "ONLY_DURING_NORMAL_WEATHER",
+        .OnlyDuringStormyWeather => "ONLY_DURING_STORMY_WEATHER",
+        .AfterWeather => "AFTER_WEATHER",
+        .Clear => "CLEAR",
+        .Always => "ALWAYS",
+    }
+}
+
+/// Parses an upstream `Weather` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn weather_from_str(s: str) -> Option<Weather> {
+    if s == "DURING_WEATHER" { .Some(.DuringWeather) }
+    else if s == "ONLY_DURING_NORMAL_WEATHER" { .Some(.OnlyDuringNormalWeather) }
+    else if s == "ONLY_DURING_STORMY_WEATHER" { .Some(.OnlyDuringStormyWeather) }
+    else if s == "AFTER_WEATHER" { .Some(.AfterWeather) }
+    else if s == "CLEAR" { .Some(.Clear) }
+    else if s == "ALWAYS" { .Some(.Always) }
+    else { .None }
+}
+
+/// Returns the `0..=5` ordinal for `w`.
+@budget(max_heap_allocs: 0)
+pub fn weather_to_u32(w: Weather) -> u32 {
+    match w {
+        .DuringWeather => 0u32,
+        .OnlyDuringNormalWeather => 1u32,
+        .OnlyDuringStormyWeather => 2u32,
+        .AfterWeather => 3u32,
+        .Clear => 4u32,
+        .Always => 5u32,
+    }
+}
+
+/// Converts a `0..=5` ordinal to `Weather`.
+@budget(max_heap_allocs: 0)
+pub fn weather_from_u32(v: u32) -> Weather {
+    match v {
+        0u32 => .DuringWeather,
+        1u32 => .OnlyDuringNormalWeather,
+        2u32 => .OnlyDuringStormyWeather,
+        3u32 => .AfterWeather,
+        4u32 => .Clear,
+        _ => .Always,
+    }
+}
+
+/// Returns the upstream JSON name for `sp`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_pos_name(sp: SpawnPos) -> str {
+    match sp {
+        .Sky => "SKY",
+        .BlockSides => "BLOCK_SIDES",
+        .BlockBottom => "BLOCK_BOTTOM",
+        .BlockTop => "BLOCK_TOP",
+        .WorldSurface => "WORLD_SURFACE",
+    }
+}
+
+/// Parses an upstream `SpawnPos` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn spawn_pos_from_str(s: str) -> Option<SpawnPos> {
+    if s == "SKY" { .Some(.Sky) }
+    else if s == "BLOCK_SIDES" { .Some(.BlockSides) }
+    else if s == "BLOCK_BOTTOM" { .Some(.BlockBottom) }
+    else if s == "BLOCK_TOP" { .Some(.BlockTop) }
+    else if s == "WORLD_SURFACE" { .Some(.WorldSurface) }
+    else { .None }
+}
+
+/// Returns the `0..=4` ordinal for `sp`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_pos_to_u32(sp: SpawnPos) -> u32 {
+    match sp {
+        .Sky => 0u32,
+        .BlockSides => 1u32,
+        .BlockBottom => 2u32,
+        .BlockTop => 3u32,
+        .WorldSurface => 4u32,
+    }
+}
+
+/// Converts a `0..=4` ordinal to `SpawnPos`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_pos_from_u32(v: u32) -> SpawnPos {
+    match v {
+        0u32 => .Sky,
+        1u32 => .BlockSides,
+        2u32 => .BlockBottom,
+        3u32 => .BlockTop,
+        _ => .WorldSurface,
+    }
+}
+
+/// Returns the effective render distance in blocks for `sp`.
+@budget(max_heap_allocs: 0)
+pub fn spawn_pos_render_distance(sp: SpawnPos, particle_dist: i32, surface_range: i32) -> i32 {
+    match sp {
+        .WorldSurface => surface_range,
+        _ => particle_dist,
+    }
+}
+
+/// Returns the upstream JSON name for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_name(rt: RenderType) -> str {
+    match rt {
+        .Opaque => "OPAQUE",
+        .Translucent => "TRANSLUCENT",
+        .Blended => "BLENDED",
+    }
+}
+
+/// Parses an upstream `RenderType` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn render_type_from_str(s: str) -> Option<RenderType> {
+    if s == "OPAQUE" { .Some(.Opaque) }
+    else if s == "TRANSLUCENT" { .Some(.Translucent) }
+    else if s == "BLENDED" { .Some(.Blended) }
+    else { .None }
+}
+
+/// Returns the `0..=2` ordinal for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_to_u32(rt: RenderType) -> u32 {
+    match rt {
+        .Opaque => 0u32,
+        .Translucent => 1u32,
+        .Blended => 2u32,
+    }
+}
+
+/// Converts a `0..=2` ordinal to `RenderType`.
+@budget(max_heap_allocs: 0)
+pub fn render_type_from_u32(v: u32) -> RenderType {
+    match v {
+        0u32 => .Opaque,
+        1u32 => .Translucent,
+        _ => .Blended,
+    }
+}
+
+/// Returns the upstream JSON name for `tt`.
+@budget(max_heap_allocs: 0)
+pub fn tint_type_name(tt: TintType) -> str {
+    match tt {
+        .Water => "WATER",
+        .Fog => "FOG",
+        .Map => "MAP",
+        .Custom => "CUSTOM",
+        .None => "NONE",
+    }
+}
+
+/// Parses an upstream `TintType` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn tint_type_from_str(s: str) -> Option<TintType> {
+    if s == "WATER" { .Some(.Water) }
+    else if s == "FOG" { .Some(.Fog) }
+    else if s == "MAP" { .Some(.Map) }
+    else if s == "CUSTOM" { .Some(.Custom) }
+    else if s == "NONE" { .Some(.None) }
+    else { .None }
+}
+
+/// Returns the `0..=4` ordinal for `tt`.
+@budget(max_heap_allocs: 0)
+pub fn tint_type_to_u32(tt: TintType) -> u32 {
+    match tt {
+        .Water => 0u32,
+        .Fog => 1u32,
+        .Map => 2u32,
+        .Custom => 3u32,
+        .None => 4u32,
+    }
+}
+
+/// Converts a `0..=4` ordinal to `TintType`.
+@budget(max_heap_allocs: 0)
+pub fn tint_type_from_u32(v: u32) -> TintType {
+    match v {
+        0u32 => .Water,
+        1u32 => .Fog,
+        2u32 => .Map,
+        3u32 => .Custom,
+        _ => .None,
+    }
+}
+
+/// Returns the upstream JSON name for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn rotation_type_name(rt: RotationType) -> str {
+    match rt {
+        .CopyCamera => "COPY_CAMERA",
+        .RelativeVelocity => "RELATIVE_VELOCITY",
+        .WorldVelocity => "WORLD_VELOCITY",
+        .Vertical => "VERTICAL",
+        .Horizontal => "HORIZONTAL",
+    }
+}
+
+/// Parses an upstream `RotationType` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn rotation_type_from_str(s: str) -> Option<RotationType> {
+    if s == "COPY_CAMERA" { .Some(.CopyCamera) }
+    else if s == "RELATIVE_VELOCITY" { .Some(.RelativeVelocity) }
+    else if s == "WORLD_VELOCITY" { .Some(.WorldVelocity) }
+    else if s == "VERTICAL" { .Some(.Vertical) }
+    else if s == "HORIZONTAL" { .Some(.Horizontal) }
+    else { .None }
+}
+
+/// Returns the `0..=4` ordinal for `rt`.
+@budget(max_heap_allocs: 0)
+pub fn rotation_type_to_u32(rt: RotationType) -> u32 {
+    match rt {
+        .CopyCamera => 0u32,
+        .RelativeVelocity => 1u32,
+        .WorldVelocity => 2u32,
+        .Vertical => 3u32,
+        .Horizontal => 4u32,
+    }
+}
+
+/// Converts a `0..=4` ordinal to `RotationType`.
+@budget(max_heap_allocs: 0)
+pub fn rotation_type_from_u32(v: u32) -> RotationType {
+    match v {
+        0u32 => .CopyCamera,
+        1u32 => .RelativeVelocity,
+        2u32 => .WorldVelocity,
+        3u32 => .Vertical,
+        _ => .Horizontal,
+    }
+}
+
+/// Returns the upstream JSON name for `ps`.
+@budget(max_heap_allocs: 0)
+pub fn particle_style_name(ps: ParticleStyle) -> str {
+    match ps {
+        .Registered => "REGISTERED",
+        .BlockModel => "BLOCK_MODEL",
+        .Custom => "CUSTOM",
+    }
+}
+
+/// Parses an upstream `ParticleStyle` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn particle_style_from_str(s: str) -> Option<ParticleStyle> {
+    if s == "REGISTERED" { .Some(.Registered) }
+    else if s == "BLOCK_MODEL" { .Some(.BlockModel) }
+    else if s == "CUSTOM" { .Some(.Custom) }
+    else { .None }
+}
+
+/// Returns the `0..=2` ordinal for `ps`.
+@budget(max_heap_allocs: 0)
+pub fn particle_style_to_u32(ps: ParticleStyle) -> u32 {
+    match ps {
+        .Custom => 0u32,
+        .BlockModel => 1u32,
+        .Registered => 2u32,
+    }
+}
+
+/// Converts a `0..=2` ordinal to `ParticleStyle`.
+@budget(max_heap_allocs: 0)
+pub fn particle_style_from_u32(v: u32) -> ParticleStyle {
+    match v {
+        0u32 => .Custom,
+        1u32 => .BlockModel,
+        _ => .Registered,
+    }
+}
+
+/// Returns the upstream JSON name for `ft`.
+@budget(max_heap_allocs: 0)
+pub fn fade_type_name(ft: FadeType) -> str {
+    match ft {
+        .InAndOut => "IN_AND_OUT",
+        .Out => "OUT",
+        .Distance => "DISTANCE",
+    }
+}
+
+/// Parses an upstream `FadeType` JSON string.
+@budget(max_heap_allocs: 0)
+pub fn fade_type_from_str(s: str) -> Option<FadeType> {
+    if s == "IN_AND_OUT" { .Some(.InAndOut) }
+    else if s == "OUT" { .Some(.Out) }
+    else if s == "DISTANCE" { .Some(.Distance) }
+    else { .None }
+}
+
+/// Returns the `0..=2` ordinal for `ft`.
+@budget(max_heap_allocs: 0)
+pub fn fade_type_to_u32(ft: FadeType) -> u32 {
+    match ft {
+        .InAndOut => 0u32,
+        .Out => 1u32,
+        .Distance => 2u32,
+    }
+}
+
+/// Converts a `0..=2` ordinal to `FadeType`.
+@budget(max_heap_allocs: 0)
+pub fn fade_type_from_u32(v: u32) -> FadeType {
+    match v {
+        0u32 => .InAndOut,
+        1u32 => .Out,
+        _ => .Distance,
+    }
+}
+
+/// Returns the opposite `FaceDir`.
+@budget(max_heap_allocs: 0)
+pub fn face_opposite(d: FaceDir) -> FaceDir {
+    match d {
+        .Down => .Up,
+        .Up => .Down,
+        .North => .South,
+        .South => .North,
+        .West => .East,
+        .East => .West,
+    }
+}
+
+/// Returns the unit integer step `(dx, dy, dz)` for `d`.
+@budget(max_heap_allocs: 0)
+pub fn face_step(d: FaceDir) -> (i32, i32, i32) {
+    match d {
+        .Down => (0i32, -1i32, 0i32),
+        .Up => (0i32, 1i32, 0i32),
+        .North => (0i32, 0i32, -1i32),
+        .South => (0i32, 0i32, 1i32),
+        .West => (-1i32, 0i32, 0i32),
+        .East => (1i32, 0i32, 0i32),
+    }
+}
+
+/// Returns Minecraft `Direction.get2DDataValue()` (`S=0, W=1, N=2, E=3`, `-1` for vertical).
+@budget(max_heap_allocs: 0)
+pub fn face_2d_data_value(d: FaceDir) -> i32 {
+    match d {
+        .South => 0i32,
+        .West => 1i32,
+        .North => 2i32,
+        .East => 3i32,
+        .Down => -1i32,
+        .Up => -1i32,
+    }
+}
+
+/// Converts a horizontal index `0..=3` to `FaceDir` (`N, E, S, W`, matching `Direction.Plane.HORIZONTAL`).
+@budget(max_heap_allocs: 0)
+pub fn face_horizontal(idx: i32) -> FaceDir {
+    match idx & 3i32 {
+        0i32 => .North,
+        1i32 => .East,
+        2i32 => .South,
+        _ => .West,
+    }
+}
+
+/// Converts a `prim.FACE_*` byte (`0..=5`) to a unit normal `(nx, ny, nz)`.
+@budget(max_heap_allocs: 0)
+pub fn prim_face_normal(face: u8) -> (f32, f32, f32) {
+    if face == prim.FACE_DOWN { (0.0f32, -1.0f32, 0.0f32) }
+    else if face == prim.FACE_UP { (0.0f32, 1.0f32, 0.0f32) }
+    else if face == prim.FACE_NORTH { (0.0f32, 0.0f32, -1.0f32) }
+    else if face == prim.FACE_SOUTH { (0.0f32, 0.0f32, 1.0f32) }
+    else if face == prim.FACE_WEST { (-1.0f32, 0.0f32, 0.0f32) }
+    else if face == prim.FACE_EAST { (1.0f32, 0.0f32, 0.0f32) }
+    else { (0.0f32, 1.0f32, 0.0f32) }
+}
+
+/// Returns `true` when `sprite_id` is in upstream `CustomParticle.dontTintTheseWhenWaterTintDisabled`
+/// (`particlerain:rain_0..15` and `particlerain:heavy_rain_0..3`).
+@budget(max_heap_allocs: 0)
+pub fn is_rain_sprite_untinted_when_disabled(sprite_id: str) -> bool {
+    sprite_id == "particlerain:rain_0" || sprite_id == "particlerain:rain_1"
+        || sprite_id == "particlerain:rain_2" || sprite_id == "particlerain:rain_3"
+        || sprite_id == "particlerain:rain_4" || sprite_id == "particlerain:rain_5"
+        || sprite_id == "particlerain:rain_6" || sprite_id == "particlerain:rain_7"
+        || sprite_id == "particlerain:rain_8" || sprite_id == "particlerain:rain_9"
+        || sprite_id == "particlerain:rain_10" || sprite_id == "particlerain:rain_11"
+        || sprite_id == "particlerain:rain_12" || sprite_id == "particlerain:rain_13"
+        || sprite_id == "particlerain:rain_14" || sprite_id == "particlerain:rain_15"
+        || sprite_id == "particlerain:heavy_rain_0" || sprite_id == "particlerain:heavy_rain_1"
+        || sprite_id == "particlerain:heavy_rain_2" || sprite_id == "particlerain:heavy_rain_3"
+}
+
+/// Precomputed `xxh64("ns:path", 0)` hashes for zero-allocation hot-path lookups.
+@derive(Copy, Eq)
+pub struct KnownHashes {
+    /// `particlerain` mod ID hash (for `SCREEN_EVENT_OPEN_CONFIG`).
+    pub mod_id: u64
+    /// `minecraft:block` registry hash.
+    pub reg_block: u64
+    /// `minecraft:worldgen/biome` registry hash.
+    pub reg_biome: u64
+    /// `particlerain:weather.snow` sound hash.
+    pub snd_snow: u64
+    /// `particlerain:weather.snow.above` sound hash.
+    pub snd_snow_above: u64
+    /// `particlerain:weather.sandstorm` sound hash.
+    pub snd_sandstorm: u64
+    /// `particlerain:weather.sandstorm.above` sound hash.
+    pub snd_sandstorm_above: u64
+    /// `minecraft:weather.rain` sound hash.
+    pub snd_rain: u64
+    /// `minecraft:weather.rain.above` sound hash.
+    pub snd_rain_above: u64
+    /// `particlerain:debug` F3 entry hash.
+    pub dbg_debug: u64
+    /// `particlerain:biome_tags` F3 entry hash.
+    pub dbg_biome_tags: u64
+    /// `c:in_overworld` biome tag hash.
+    pub tag_c_in_overworld: u64
+    /// `minecraft:is_overworld` biome tag hash.
+    pub tag_mc_is_overworld: u64
+    /// `minecraft:fences` block tag hash (used to probe `MTAG` readiness).
+    pub tag_mc_fences: u64
+    /// `minecraft:oak_fence` block hash (used to probe `MTAG` readiness).
+    pub blk_oak_fence: u64
+    /// `minecraft:dead_bush` block hash (default `shrub` 3D cross model).
+    pub blk_dead_bush: u64
+    /// `minecraft:dripping_water` particle hash (spawned when `StreakParticle` leaves a wall).
+    pub part_dripping_water: u64
+    /// `minecraft:rain` particle hash.
+    pub part_rain: u64
+    /// `minecraft:smoke` particle hash.
+    pub part_smoke: u64
+    /// `minecraft:cloud` particle hash.
+    pub part_cloud: u64
+    /// `particlerain:new_custom_particle` sprite hash.
+    pub spr_new_custom: u64
+    /// `particlerain:streak` sprite hash.
+    pub spr_streak: u64
+    /// `minecraft:block/dead_bush` internal sprite hash.
+    pub spr_dead_bush: u64
+}
+
+/// Computes all `KnownHashes` once at initialization.
+pub fn KnownHashes.new() -> KnownHashes {
+    KnownHashes {
+        mod_id: prim.id_hash_full(MOD_ID)
+        reg_block: prim.id_hash_full(REG_BLOCK)
+        reg_biome: prim.id_hash_full(REG_BIOME)
+        snd_snow: prim.id_hash_full(SOUND_SNOW_ID)
+        snd_snow_above: prim.id_hash_full(SOUND_SNOW_ABOVE_ID)
+        snd_sandstorm: prim.id_hash_full(SOUND_SANDSTORM_ID)
+        snd_sandstorm_above: prim.id_hash_full(SOUND_SANDSTORM_ABOVE_ID)
+        snd_rain: prim.id_hash_full(SOUND_RAIN_ID)
+        snd_rain_above: prim.id_hash_full(SOUND_RAIN_ABOVE_ID)
+        dbg_debug: prim.id_hash_full(DEBUG_ENTRY_DEBUG_ID)
+        dbg_biome_tags: prim.id_hash_full(DEBUG_ENTRY_BIOME_TAGS_ID)
+        tag_c_in_overworld: prim.id_hash_full("c:in_overworld")
+        tag_mc_is_overworld: prim.id_hash_full("minecraft:is_overworld")
+        tag_mc_fences: prim.id_hash_full("minecraft:fences")
+        blk_oak_fence: prim.id_hash_full("minecraft:oak_fence")
+        blk_dead_bush: prim.id_hash_full("minecraft:dead_bush")
+        part_dripping_water: prim.id_hash_full("minecraft:dripping_water")
+        part_rain: prim.id_hash_full("minecraft:rain")
+        part_smoke: prim.id_hash_full("minecraft:smoke")
+        part_cloud: prim.id_hash_full("minecraft:cloud")
+        spr_new_custom: prim.id_hash_full("particlerain:new_custom_particle")
+        spr_streak: prim.id_hash_full("particlerain:streak")
+        spr_dead_bush: prim.id_hash_full("minecraft:block/dead_bush")
+    }
+}
+
+priv fn make_variable_sound_def() -> content.SoundDef {
+    content.SoundDef {
+        id_hash: 0u64
+        name_off: 0u32
+        name_len: 0u32
+        subtitle_off: 0u32
+        subtitle_len: 0u32
+        volume: 1.0f32
+        pitch: 1.0f32
+        range: 16.0f32
+        flags: 0u32
+    }
+}
+
+/// Registers the 4 upstream `particlerain:weather.*` variable-range `SoundEvent`s
+/// into `MCNT` `TBL_SOUND`. Harvested automatically by `marrow fuse --compile`.
+///
+/// Note: upstream `v4.0.5` registers zero `ParticleType`s in `BuiltInRegistries.PARTICLE_TYPE`.
+pub fn register_content(mut pack: content.ContentPackBuilder) {
+    pack.add_sound(RESOURCE_NS, "weather.snow", "", make_variable_sound_def())
+    pack.add_sound(RESOURCE_NS, "weather.snow.above", "", make_variable_sound_def())
+    pack.add_sound(RESOURCE_NS, "weather.sandstorm", "", make_variable_sound_def())
+    pack.add_sound(RESOURCE_NS, "weather.sandstorm.above", "", make_variable_sound_def())
+}

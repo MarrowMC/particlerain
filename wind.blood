@@ -1,0 +1,98 @@
+namespace particlerain
+
+// Upstream `ParticleRain.getWind` / `oneWindPlease` / `yLevelWindMultiplier`
+// and `WindManager` velocity coupling. All hot paths are zero-allocation.
+
+/// Upstream `ParticleRain.yLevelWindMultiplier`: `clamp((y - 50) / 40, 0, 1)`.
+@budget(max_heap_allocs: 0)
+pub fn y_level_wind_multiplier(y: f64) -> f32 {
+    if !std.f64.is_finite(y) {
+        return 0.0f32
+    }
+    let t: f64 = (y - 50.0f64) / 40.0f64
+    if t <= 0.0f64 {
+        0.0f32
+    } else if t >= 1.0f64 {
+        1.0f32
+    } else {
+        t.to_f32()
+    }
+}
+
+/// Upstream `ParticleRain.oneWindPlease`:
+/// `-(sin(pos*freq + time) * sin(pos*freq*0.5 + time*0.5) * max + max)`.
+/// Negative sign matches v4.0.3+ cloud-direction reversal.
+@budget(max_heap_allocs: 0)
+pub fn one_wind_please(pos: f32, frequency: f32, time: f32, max_strength: f32) -> f32 {
+    let phase: f64 = (pos * frequency + time).to_f64()
+    if !std.f64.is_finite(phase) {
+        return 0.0f32
+    }
+    let s1: f32 = std.f64.sin(phase).to_f32()
+    let s2: f32 = std.f64.sin(phase * 0.5f64).to_f32()
+    -(s1 * s2 * max_strength + max_strength)
+}
+
+/// Computes the horizontal wind vector `(wx, wz)` at `(x, y, z)` and `game_time`.
+///
+/// Note on `y_level_adjustment == false`: upstream `v4.0.5` `ParticleRain.java:180`
+/// wrote `wind.yLevelAdjustment ? yLevelWindMultiplier(y) : 0`, which zeroed all
+/// wind when disabled; here `false` applies uniform `1.0` so disabling Y-level
+/// adjustment keeps wind constant at all altitudes (set `strength = 0` to disable wind).
+@budget(max_heap_allocs: 0)
+pub fn get_wind(
+    strength: f32,
+    gust_frequency: f32,
+    modulation_speed: f32,
+    y_level_adjustment: bool,
+    game_time: i64,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> (f32, f32) {
+    if strength == 0.0f32 || !std.f32.is_finite(strength) {
+        return (0.0f32, 0.0f32)
+    }
+    let mult: f32 = if y_level_adjustment { y_level_wind_multiplier(y) } else { 1.0f32 }
+    if mult == 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    // Wrap game_time cleanly for long-running worlds without losing float precision.
+    let shift: f32 = ((game_time % 1_000_000i64).to_f64() * modulation_speed.to_f64()).to_f32()
+    let wx: f32 = one_wind_please(x.to_f32(), gust_frequency, shift, strength) * mult
+    let wz: f32 = one_wind_please(z.to_f32(), gust_frequency, shift, strength) * mult
+    (wx, wz)
+}
+
+/// Upstream `WindManager.windMultiplier`: `stormWindStrength` during thunder, else `windStrength`.
+@budget(max_heap_allocs: 0)
+pub fn wind_multiplier(is_thundering: bool, wind_strength: f32, storm_wind_strength: f32) -> f32 {
+    if is_thundering { storm_wind_strength } else { wind_strength }
+}
+
+/// Applies one tick of cumulative wind (`WindManager.applyWind`) to `(xd, zd)`.
+@budget(max_heap_allocs: 0)
+pub fn apply_wind_step(
+    xd: f64,
+    zd: f64,
+    wx: f32,
+    wz: f32,
+    multiplier: f32,
+) -> (f64, f64) {
+    if multiplier == 0.0f32 {
+        return (xd, zd)
+    }
+    (xd + (wx * multiplier).to_f64(), zd + (wz * multiplier).to_f64())
+}
+
+/// Applies initial spawn wind (`WindManager.applySpawnWind`, `multiplier * 10`) to `(xd, zd)`.
+@budget(max_heap_allocs: 0)
+pub fn apply_spawn_wind(
+    xd: f64,
+    zd: f64,
+    wx: f32,
+    wz: f32,
+    multiplier: f32,
+) -> (f64, f64) {
+    apply_wind_step(xd, zd, wx, wz, multiplier * 10.0f32)
+}

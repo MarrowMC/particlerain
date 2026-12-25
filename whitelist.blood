@@ -1,0 +1,284 @@
+namespace particlerain
+
+// Upstream `Whitelist<T>` (block and biome ID/tag whitelist or blacklist),
+// `Identifier` validation/normalization, and `Color.decode` `#RRGGBB` codec.
+
+/// Maximum entries retained in a single `Whitelist` or `spriteLocations` list.
+pub const MAX_LIST_ENTRIES: u64 = 256u64
+
+/// Block or biome whitelist/blacklist matching upstream `pigcart.particlerain.config.Whitelist`.
+pub struct Whitelist {
+    /// `true` = whitelist (only matches allowed), `false` = blacklist (matches excluded).
+    pub is_whitelist: bool
+    /// Raw configured entries (`"ns:path"` or `"#ns:path"`).
+    pub entries: Vec<str>
+    /// Compiled `xxh64("ns:path", 0)` hashes for `#`-prefixed tag entries.
+    pub tag_hashes: Vec<u64>
+    /// Compiled `xxh64("ns:path", 0)` hashes for direct ID entries.
+    pub id_hashes: Vec<u64>
+}
+
+/// Creates an empty whitelist (`is_whitelist = true`, matches everything).
+pub fn Whitelist.empty() -> Whitelist {
+    Whitelist {
+        is_whitelist: true
+        entries: Vec.new<str>()
+        tag_hashes: Vec.new<u64>()
+        id_hashes: Vec.new<u64>()
+    }
+}
+
+/// Creates a `Whitelist` from `is_whitelist` and `entries`, compiling internal hash lists.
+pub fn Whitelist.from_entries(is_whitelist: bool, move entries: Vec<str>) -> Whitelist {
+    let w: Whitelist = Whitelist {
+        is_whitelist: is_whitelist
+        entries: move entries
+        tag_hashes: Vec.new<u64>()
+        id_hashes: Vec.new<u64>()
+    }
+    w.compile()
+    w
+}
+
+/// Deep-clones a `Whitelist`.
+pub fn clone_whitelist(w: Whitelist) -> Whitelist {
+    let es: Vec<str> = Vec.with_capacity<str>(w.entries.len())
+    let i: u64 = 0u64
+    while i < w.entries.len() {
+        es.push(w.entries[i].clone())
+        i += 1u64
+    }
+    let th: Vec<u64> = Vec.with_capacity<u64>(w.tag_hashes.len())
+    let ti: u64 = 0u64
+    while ti < w.tag_hashes.len() {
+        th.push(w.tag_hashes[ti])
+        ti += 1u64
+    }
+    let ih: Vec<u64> = Vec.with_capacity<u64>(w.id_hashes.len())
+    let ii: u64 = 0u64
+    while ii < w.id_hashes.len() {
+        ih.push(w.id_hashes[ii])
+        ii += 1u64
+    }
+    Whitelist {
+        is_whitelist: w.is_whitelist
+        entries: move es
+        tag_hashes: move th
+        id_hashes: move ih
+    }
+}
+
+/// Returns `true` when two `Whitelist`s have identical mode and ordered entries.
+pub fn whitelist_eq(a: Whitelist, b: Whitelist) -> bool {
+    if a.is_whitelist != b.is_whitelist || a.entries.len() != b.entries.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.entries.len() {
+        if a.entries[i] != b.entries[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_ns_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn is_valid_path_byte(b: u8) -> bool {
+    is_valid_ns_byte(b) || b == 47u8
+}
+
+/// Validates and normalizes a Minecraft `Identifier` (`"path"` -> `"minecraft:path"`,
+/// `"ns:path"` -> `"ns:path"`). Returns `.None` for invalid characters or empty parts.
+pub fn normalize_identifier(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 || s.len() > 256u64 {
+        return .None
+    }
+    let colon_idx: u64 = s.len()
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 58u8 {
+            if colon_idx != s.len() {
+                return .None
+            }
+            colon_idx = i
+        }
+        i += 1u64
+    }
+    if colon_idx == s.len() {
+        let p: u64 = 0u64
+        while p < s.len() {
+            if !is_valid_path_byte(s.byte(p)) {
+                return .None
+            }
+            p += 1u64
+        }
+        return .Some("minecraft:${s}")
+    }
+    if colon_idx == 0u64 || colon_idx + 1u64 >= s.len() {
+        return .None
+    }
+    let ni: u64 = 0u64
+    while ni < colon_idx {
+        if !is_valid_ns_byte(s.byte(ni)) {
+            return .None
+        }
+        ni += 1u64
+    }
+    let pi: u64 = colon_idx + 1u64
+    while pi < s.len() {
+        if !is_valid_path_byte(s.byte(pi)) {
+            return .None
+        }
+        pi += 1u64
+    }
+    .Some(s.clone())
+}
+
+/// Validates a `Whitelist` entry (`"ns:path"` or `"#ns:path"`).
+pub fn is_valid_whitelist_entry(raw: str) -> bool {
+    let s: str = raw.trim()
+    if s.len() == 0u64 {
+        return false
+    }
+    if s.starts_with("#") {
+        normalize_identifier(s[1u64..s.len()]).is_some()
+    } else {
+        normalize_identifier(s).is_some()
+    }
+}
+
+/// Rebuilds `tag_hashes` and `id_hashes` from `entries` (matches `populateInternalLists`).
+pub fn Whitelist.compile(mut w: Whitelist) {
+    w.tag_hashes.clear()
+    w.id_hashes.clear()
+    let i: u64 = 0u64
+    while i < w.entries.len() {
+        let s: str = w.entries[i].trim()
+        if s.starts_with("#") {
+            if normalize_identifier(s[1u64..s.len()]) is .Some(norm) {
+                w.tag_hashes.push(prim.id_hash_full(norm))
+            }
+        } else if s.len() > 0u64 {
+            if normalize_identifier(s) is .Some(norm) {
+                w.id_hashes.push(prim.id_hash_full(norm))
+            }
+        }
+        i += 1u64
+    }
+}
+
+/// Evaluates `Whitelist.contains` against a live `marrow.Data` tag table.
+/// Matches upstream: an empty `entries` list always returns `true`.
+@budget(max_heap_allocs: 0)
+pub fn Whitelist.contains_live(w: Whitelist, entry_hash: u64) -> bool needs { marrow.Data } {
+    if w.entries.len() == 0u64 {
+        return true
+    }
+    if entry_hash == 0u64 {
+        return !w.is_whitelist
+    }
+    let key: resource.ResourceKey = resource.key_from_bits(entry_hash)
+    let ti: u64 = 0u64
+    while ti < w.tag_hashes.len() {
+        if marrow.Data.tag_has(w.tag_hashes[ti], key) {
+            return w.is_whitelist
+        }
+        ti += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < w.id_hashes.len() {
+        if w.id_hashes[ii] == entry_hash {
+            return w.is_whitelist
+        }
+        ii += 1u64
+    }
+    !w.is_whitelist
+}
+
+/// Pure, zero-allocation `Whitelist.contains` for unit tests given a pre-resolved slice of tag hashes.
+@budget(max_heap_allocs: 0)
+pub fn Whitelist.contains_pure(w: Whitelist, entry_hash: u64, member_tags: [u64]) -> bool {
+    if w.entries.len() == 0u64 {
+        return true
+    }
+    if entry_hash == 0u64 {
+        return !w.is_whitelist
+    }
+    let ti: u64 = 0u64
+    while ti < w.tag_hashes.len() {
+        let th: u64 = w.tag_hashes[ti]
+        let mi: u64 = 0u64
+        while mi < member_tags.len() {
+            if member_tags[mi] == th {
+                return w.is_whitelist
+            }
+            mi += 1u64
+        }
+        ti += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < w.id_hashes.len() {
+        if w.id_hashes[ii] == entry_hash {
+            return w.is_whitelist
+        }
+        ii += 1u64
+    }
+    !w.is_whitelist
+}
+
+/// Parses a `#RRGGBB`, `0xRRGGBB`, or `0XRRGGBB` color string (matching `java.awt.Color.decode`)
+/// into `0x00RRGGBB`. Returns `.None` on invalid input.
+pub fn parse_color_hex(raw: str) -> Option<u32> {
+    let s: str = raw.trim()
+    let start: u64 = if s.starts_with("#") {
+        1u64
+    } else if s.starts_with("0x") || s.starts_with("0X") {
+        2u64
+    } else {
+        let dec: u64 = try {
+            std.num.parse_u64(s)?
+        } catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if dec > 0x00FF_FFFFu64 {
+            return .None
+        }
+        return .Some(dec.to_u32())
+    }
+    let n: u64 = s.len() - start
+    if n == 0u64 || n > 6u64 {
+        return .None
+    }
+    let acc: u32 = 0u32
+    let i: u64 = start
+    while i < s.len() {
+        let .Some(d) = prim.hex_nibble(s.byte(i)) else {
+            return .None
+        }
+        acc = (acc << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    .Some(acc & 0x00FF_FFFFu32)
+}
+
+/// Formats `0x00RRGGBB` as uppercase `"#RRGGBB"` (matches `ParticleLoader.ColorTypeAdapter`).
+pub fn format_color_hex(rgb: u32) -> str {
+    let digits: str = "0123456789ABCDEF"
+    let out: str = "#"
+    let shift: i32 = 20i32
+    while shift >= 0i32 {
+        let nib: u64 = ((rgb >> shift.to_u32()) & 0xFu32).to_u64()
+        out.push(digits[nib..(nib + 1u64)])
+        shift -= 4i32
+    }
+    out
+}

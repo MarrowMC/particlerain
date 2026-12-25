@@ -1,0 +1,1762 @@
+namespace particlerain
+
+// Upstream `ConfigData` (v8), `ParticleData`, `ParticleLoader` (stacked
+// `assets/particlerain/particles.json` + partial-field merge + diff-only save),
+// `ConfigManager` (persisted via `marrow.Save` in `config/particlerain.bcfg`),
+// `ConfigResponders` formatters, and `localize_or`.
+
+/// Maximum `perf.particleAmount` (fits comfortably inside MRHI's 1 MiB `DYN_VBO`).
+pub const MAX_PARTICLE_AMOUNT: i32 = 4096i32
+/// Maximum `perf.particleDistance` in blocks.
+pub const MAX_PARTICLE_DISTANCE: i32 = 64i32
+/// Maximum `perf.surfaceRange` in blocks.
+pub const MAX_SURFACE_RANGE: i32 = 256i32
+/// Maximum total `ParticleData` entries (pack + user-added).
+pub const MAX_PARTICLE_DEFS: u64 = 128u64
+/// Maximum resource-pack stack layers read for `particlerain:particles.json`.
+pub const MAX_PARTICLE_JSON_LAYERS: u32 = 32u32
+/// Maximum bytes read from a single `particles.json` layer.
+pub const MAX_PARTICLE_JSON_BYTES: u64 = 262_144u64
+/// Maximum bytes persisted into `Save.cfg_set("particles_json", ...)` (`.bcfg` limit is 64 KiB).
+pub const MAX_SAVED_PARTICLES_JSON_BYTES: u64 = 60_000u64
+/// Maximum JSON nesting depth accepted by the `particles.json` parser.
+priv const MAX_JSON_DEPTH: u32 = 16u32
+
+// `.bcfg` keys (auto-prefixed with `particlerain.` by `marrow.Save`).
+priv const KEY_VERSION: str = "config_version"
+priv const KEY_PARTICLE_AMOUNT: str = "perf.particle_amount"
+priv const KEY_STORM_DENSITY: str = "perf.particle_storm_density"
+priv const KEY_PARTICLE_DIST: str = "perf.particle_distance"
+priv const KEY_SURFACE_RANGE: str = "perf.surface_range"
+priv const KEY_RAIN_VOL: str = "sound.rain_volume"
+priv const KEY_SNOW_VOL: str = "sound.snow_volume"
+priv const KEY_WIND_VOL: str = "sound.wind_volume"
+priv const KEY_WIND_STRENGTH: str = "wind.strength"
+priv const KEY_WIND_GUST_FREQ: str = "wind.gust_frequency"
+priv const KEY_WIND_MOD_SPEED: str = "wind.modulation_speed"
+priv const KEY_WIND_Y_ADJ: str = "wind.y_level_adjustment"
+priv const KEY_DEF_RAIN: str = "compat.render_default_rain"
+priv const KEY_DEF_SNOW: str = "compat.render_default_snow"
+priv const KEY_DEF_SPLASH: str = "compat.do_default_splashing"
+priv const KEY_WATER_TINT: str = "compat.water_tint"
+priv const KEY_TINT_MIX: str = "compat.tint_mix"
+priv const KEY_NO_TINT_SHADERS: str = "compat.dont_tint_with_shaders"
+priv const KEY_CROSS_BIOME: str = "compat.cross_biome_border"
+priv const KEY_HEIGHTMAP_TEMP: str = "compat.use_heightmap_temp"
+priv const KEY_IGNORE_BLOCKS: str = "compat.weather_ignore_blocks"
+priv const KEY_IGNORE_IS_WL: str = "compat.weather_ignore_is_whitelist"
+priv const KEY_DO_HEIGHT_LIMIT: str = "compat.do_spawn_height_limit"
+priv const KEY_HEIGHT_LIMIT: str = "compat.spawn_height_limit"
+priv const KEY_RIPPLE_RES: str = "compat.ripple_res"
+priv const KEY_RIPPLE_PACK_RES: str = "compat.ripple_use_pack_res"
+priv const KEY_PARTICLES_JSON: str = "particles_json"
+
+/// Upstream `ConfigData.PerformanceOptions`.
+@derive(Copy, Eq)
+pub struct PerformanceOptions {
+    /// Target/maximum live tracked weather particles (default `1500`).
+    pub particle_amount: i32
+    /// Storm sky-spawn density multiplier (default `1.5`).
+    pub particle_storm_density: f32
+    /// Sky/block particle spawn and render distance in blocks (default `16`).
+    pub particle_distance: i32
+    /// Surface particle spawn and render range in blocks (default `100`).
+    pub surface_range: i32
+}
+
+/// Upstream `ConfigData.SoundOptions`.
+@derive(Copy, Eq)
+pub struct SoundOptions {
+    /// Rain sound volume `0.0..=1.0` (default `0.2`, `0` = OFF).
+    pub rain_volume: f32
+    /// Snow sound volume `0.0..=1.0` (default `0.1`, `0` = OFF).
+    pub snow_volume: f32
+    /// Sandstorm wind sound volume `0.0..=1.0` (default `0.1`, `0` = OFF).
+    pub wind_volume: f32
+}
+
+/// Upstream `ConfigData.WindOptions`.
+@derive(Copy, Eq)
+pub struct WindOptions {
+    /// Base wind strength (default `0.03`).
+    pub strength: f32
+    /// Spatial gust frequency (default `0.15`).
+    pub gust_frequency: f32
+    /// Temporal wind modulation speed (default `0.1`).
+    pub modulation_speed: f32
+    /// Scale wind with altitude (`y = 50..90`, default `true`).
+    pub y_level_adjustment: bool
+}
+
+/// Upstream `ConfigData.CompatibilityOptions` (excluding Fabric-only `syncRegistries`).
+pub struct CompatibilityOptions {
+    /// Render vanilla rain columns (default `false`; suppression awaits `GAP-PR-01`).
+    pub render_default_rain: bool
+    /// Render vanilla snow columns (default `false`; suppression awaits `GAP-PR-01`).
+    pub render_default_snow: bool
+    /// Spawn vanilla weather splash particles (default `false`; suppression awaits `GAP-PR-01`).
+    pub do_default_splashing: bool
+    /// Tint rain/water particles with biome water + fog color (default `true`).
+    pub water_tint: bool
+    /// Mix ratio from biome water color (`0`) toward sky/fog color (`1`) (default `0.6`).
+    pub tint_mix: f32
+    /// Skip water tinting while a shaderpack (`ATMO_FLAG_BSZP_ZIP`) is active (default `true`).
+    pub dont_tint_with_shaders: bool
+    /// Allow particles to drift across biome climate borders (default `false`).
+    pub cross_biome_border: bool
+    /// Sample precipitation temperature at the heightmap surface (default `true`).
+    pub use_heightmap_temp: bool
+    /// Blocks that weather passes through instead of stopping on.
+    pub weather_ignore_blocks: Whitelist
+    /// Clamp sky spawns and suppress weather sounds above `spawn_height_limit` (default `false`).
+    pub do_spawn_height_limit: bool
+    /// Height limit in blocks (`0` = automatic world cloud height, default `0`).
+    pub spawn_height_limit: i32
+    /// Manual procedural ripple texture resolution `4..=256` (default `16`).
+    pub ripple_res: i32
+    /// Match ripple resolution to `minecraft:big_smoke_0` width (default `true`).
+    pub ripple_use_pack_res: bool
+}
+
+/// Complete upstream `ConfigData` (`configVersion = 8`).
+pub struct ConfigData {
+    /// Schema version (`CONFIG_VERSION = 8`).
+    pub config_version: u8
+    /// Performance options.
+    pub perf: PerformanceOptions
+    /// Sound volume options.
+    pub sound: SoundOptions
+    /// Wind simulation options.
+    pub wind: WindOptions
+    /// Compatibility and rendering options.
+    pub compat: CompatibilityOptions
+}
+
+/// Returns upstream `v4.0.5` default `ConfigData`.
+pub fn ConfigData.defaults() -> ConfigData {
+    ConfigData {
+        config_version: CONFIG_VERSION
+        perf: PerformanceOptions {
+            particle_amount: 1500i32
+            particle_storm_density: 1.5f32
+            particle_distance: 16i32
+            surface_range: 100i32
+        }
+        sound: SoundOptions {
+            rain_volume: 0.2f32
+            snow_volume: 0.1f32
+            wind_volume: 0.1f32
+        }
+        wind: WindOptions {
+            strength: 0.03f32
+            gust_frequency: 0.15f32
+            modulation_speed: 0.1f32
+            y_level_adjustment: true
+        }
+        compat: CompatibilityOptions {
+            render_default_rain: false
+            render_default_snow: false
+            do_default_splashing: false
+            water_tint: true
+            tint_mix: 0.6f32
+            dont_tint_with_shaders: true
+            cross_biome_border: false
+            use_heightmap_temp: true
+            weather_ignore_blocks: Whitelist.from_entries(true, [
+                "#minecraft:fences",
+                "#minecraft:all_signs",
+                "minecraft:barrier",
+            ])
+            do_spawn_height_limit: false
+            spawn_height_limit: 0i32
+            ripple_res: 16i32
+            ripple_use_pack_res: true
+        }
+    }
+}
+
+/// Deep-clones a `ConfigData`.
+pub fn clone_config(c: ConfigData) -> ConfigData {
+    ConfigData {
+        config_version: c.config_version
+        perf: c.perf
+        sound: c.sound
+        wind: c.wind
+        compat: CompatibilityOptions {
+            render_default_rain: c.compat.render_default_rain
+            render_default_snow: c.compat.render_default_snow
+            do_default_splashing: c.compat.do_default_splashing
+            water_tint: c.compat.water_tint
+            tint_mix: c.compat.tint_mix
+            dont_tint_with_shaders: c.compat.dont_tint_with_shaders
+            cross_biome_border: c.compat.cross_biome_border
+            use_heightmap_temp: c.compat.use_heightmap_temp
+            weather_ignore_blocks: clone_whitelist(c.compat.weather_ignore_blocks)
+            do_spawn_height_limit: c.compat.do_spawn_height_limit
+            spawn_height_limit: c.compat.spawn_height_limit
+            ripple_res: c.compat.ripple_res
+            ripple_use_pack_res: c.compat.ripple_use_pack_res
+        }
+    }
+}
+
+/// Clamps an `i32` into `[lo, hi]`.
+@budget(max_heap_allocs: 0)
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Sanitizes a possibly non-finite `f32` into `[lo, hi]`, returning `fallback` on NaN/Inf.
+@budget(max_heap_allocs: 0)
+pub fn sanitize_f32(v: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
+    if !std.f32.is_finite(v) {
+        fallback
+    } else {
+        math.clamp_f32(v, lo, hi)
+    }
+}
+
+/// Sanitizes all fields of `ConfigData` and recompiles `weather_ignore_blocks`.
+pub fn sanitize_config(c: ConfigData) -> ConfigData {
+    let out: ConfigData = clone_config(c)
+    out.config_version = CONFIG_VERSION
+    out.perf.particle_amount = clamp_i32(out.perf.particle_amount, 0i32, MAX_PARTICLE_AMOUNT)
+    out.perf.particle_storm_density = sanitize_f32(out.perf.particle_storm_density, 0.0f32, 10.0f32, 1.5f32)
+    out.perf.particle_distance = clamp_i32(out.perf.particle_distance, 1i32, MAX_PARTICLE_DISTANCE)
+    out.perf.surface_range = clamp_i32(out.perf.surface_range, 1i32, MAX_SURFACE_RANGE)
+    out.sound.rain_volume = sanitize_f32(out.sound.rain_volume, 0.0f32, 1.0f32, 0.2f32)
+    out.sound.snow_volume = sanitize_f32(out.sound.snow_volume, 0.0f32, 1.0f32, 0.1f32)
+    out.sound.wind_volume = sanitize_f32(out.sound.wind_volume, 0.0f32, 1.0f32, 0.1f32)
+    out.wind.strength = sanitize_f32(out.wind.strength, -2.0f32, 2.0f32, 0.03f32)
+    out.wind.gust_frequency = sanitize_f32(out.wind.gust_frequency, 0.0f32, 10.0f32, 0.15f32)
+    out.wind.modulation_speed = sanitize_f32(out.wind.modulation_speed, 0.0f32, 10.0f32, 0.1f32)
+    out.compat.tint_mix = sanitize_f32(out.compat.tint_mix, 0.0f32, 1.0f32, 0.6f32)
+    out.compat.spawn_height_limit = clamp_i32(out.compat.spawn_height_limit, -2048i32, 2048i32)
+    out.compat.ripple_res = clamp_i32(out.compat.ripple_res, 4i32, 256i32)
+    if out.compat.weather_ignore_blocks.entries.len() > MAX_LIST_ENTRIES {
+        let trimmed: Vec<str> = Vec.with_capacity<str>(MAX_LIST_ENTRIES)
+        let i: u64 = 0u64
+        while i < MAX_LIST_ENTRIES {
+            trimmed.push(out.compat.weather_ignore_blocks.entries[i].clone())
+            i += 1u64
+        }
+        out.compat.weather_ignore_blocks.entries = move trimmed
+    }
+    out.compat.weather_ignore_blocks.compile()
+    out
+}
+
+/// Complete customizable weather particle definition matching upstream `ParticleData`.
+pub struct ParticleData {
+    /// Unique particle key (e.g. `"rain"`, `"streak"`, or user-defined ID).
+    pub id: str
+    /// `CUSTOM`, `BLOCK_MODEL`, or `REGISTERED`.
+    pub particle_style: ParticleStyle
+    /// Target `SimpleParticleType` ID when `particle_style == .Registered`.
+    pub registered_particle_id: str
+    /// Target `Block` ID when `particle_style == .BlockModel`.
+    pub block_id: str
+    /// Whether this particle effect spawns.
+    pub enabled: bool
+    /// Relative spawn probability `0.0..=1.0`.
+    pub density: f32
+    /// Weather condition required to spawn.
+    pub weather: Weather
+    /// Bitmask of allowed `Precipitation` values (`PRECIP_BIT_*`).
+    pub precipitation_mask: u8
+    /// Biome whitelist/blacklist.
+    pub biome_list: Whitelist
+    /// Block whitelist/blacklist.
+    pub block_list: Whitelist
+    /// Require `sourcePos.y >= getHeight(x, z)` for block-face spawns.
+    pub needs_sky_access: bool
+    /// Spawn location mode (`SKY`, `BLOCK_*`, `WORLD_SURFACE`).
+    pub spawn_pos: SpawnPos
+    /// Normal-weather wind multiplier.
+    pub wind_strength: f32
+    /// Thunderstorm wind multiplier.
+    pub storm_wind_strength: f32
+    /// Gravity multiplier (applied as `yd -= 0.04 * gravity`).
+    pub gravity: f32
+    /// Rotation speed multiplier.
+    pub rotation_amount: f32
+    /// Bounce impulse multiplier on non-source-fluid collisions.
+    pub bounciness: f32
+    /// Maximum lifetime in ticks.
+    pub lifetime: i32
+    /// Peak opacity `0.0..=1.0`.
+    pub opacity: f32
+    /// Alpha fade curve (`IN_AND_OUT`, `OUT`, `DISTANCE`).
+    pub fade_type: FadeType
+    /// Base quad half-size in blocks.
+    pub size: f32
+    /// Distance-based size scaling factor (`0.0..=1.0`; `1.0` adds FOV lock).
+    pub distance_scaling: f32
+    /// Render layer (`OPAQUE`, `TRANSLUCENT`, `BLENDED`).
+    pub render_type: RenderType
+    /// Cycle through `sprite_locations` by age instead of picking one at spawn.
+    pub animate_sprites: bool
+    /// Sprite identifiers (`"ns:path"` inside `textures/particle/` or generated).
+    pub sprite_locations: Vec<str>
+    /// Tint source (`WATER`, `FOG`, `MAP`, `CUSTOM`, `NONE`).
+    pub tint_type: TintType
+    /// Custom tint RGB (`0x00RRGGBB`) when `tint_type == .Custom`.
+    pub custom_tint: u32
+    /// Quad orientation mode (`COPY_CAMERA`, `RELATIVE_VELOCITY`, etc.).
+    pub rotation_type: RotationType
+    /// Transient `xxh64` of normalized `registered_particle_id`.
+    pub registered_particle_hash: u64
+    /// Transient `xxh64` of normalized `block_id`.
+    pub block_hash: u64
+    /// Transient `true` when `id == "streak"`.
+    pub is_streak: bool
+    /// Transient resolved atlas sprite slot indices aligned to `sprite_locations`.
+    pub sprite_slots: Vec<u16>
+    /// Transient per-sprite flag matching `is_rain_sprite_untinted_when_disabled`.
+    pub sprite_is_rain: Vec<bool>
+}
+
+/// Returns upstream `new ParticleData()` default values.
+pub fn ParticleData.defaults() -> ParticleData {
+    let d: ParticleData = ParticleData {
+        id: "new_particle"
+        particle_style: .Custom
+        registered_particle_id: "minecraft:cloud"
+        block_id: "minecraft:dead_bush"
+        enabled: true
+        density: 1.0f32
+        weather: .DuringWeather
+        precipitation_mask: PRECIP_BIT_RAIN
+        biome_list: Whitelist.empty()
+        block_list: Whitelist.empty()
+        needs_sky_access: true
+        spawn_pos: .Sky
+        wind_strength: 0.1f32
+        storm_wind_strength: 0.5f32
+        gravity: 0.1f32
+        rotation_amount: 0.0f32
+        bounciness: 0.0f32
+        lifetime: 3000i32
+        opacity: 1.0f32
+        fade_type: .Distance
+        size: 0.5f32
+        distance_scaling: 0.0f32
+        render_type: .Translucent
+        animate_sprites: false
+        sprite_locations: ["particlerain:new_custom_particle"]
+        tint_type: .None
+        custom_tint: 0x0000_0000u32
+        rotation_type: .CopyCamera
+        registered_particle_hash: 0u64
+        block_hash: 0u64
+        is_streak: false
+        sprite_slots: Vec.new<u16>()
+        sprite_is_rain: Vec.new<bool>()
+    }
+    d.update_transient()
+    d
+}
+
+/// Deep-clones a `ParticleData`.
+pub fn clone_particle_data(d: ParticleData) -> ParticleData {
+    let sl: Vec<str> = Vec.with_capacity<str>(d.sprite_locations.len())
+    let i: u64 = 0u64
+    while i < d.sprite_locations.len() {
+        sl.push(d.sprite_locations[i].clone())
+        i += 1u64
+    }
+    let ss: Vec<u16> = Vec.with_capacity<u16>(d.sprite_slots.len())
+    let si: u64 = 0u64
+    while si < d.sprite_slots.len() {
+        ss.push(d.sprite_slots[si])
+        si += 1u64
+    }
+    let sr: Vec<bool> = Vec.with_capacity<bool>(d.sprite_is_rain.len())
+    let ri: u64 = 0u64
+    while ri < d.sprite_is_rain.len() {
+        sr.push(d.sprite_is_rain[ri])
+        ri += 1u64
+    }
+    ParticleData {
+        id: d.id.clone()
+        particle_style: d.particle_style
+        registered_particle_id: d.registered_particle_id.clone()
+        block_id: d.block_id.clone()
+        enabled: d.enabled
+        density: d.density
+        weather: d.weather
+        precipitation_mask: d.precipitation_mask
+        biome_list: clone_whitelist(d.biome_list)
+        block_list: clone_whitelist(d.block_list)
+        needs_sky_access: d.needs_sky_access
+        spawn_pos: d.spawn_pos
+        wind_strength: d.wind_strength
+        storm_wind_strength: d.storm_wind_strength
+        gravity: d.gravity
+        rotation_amount: d.rotation_amount
+        bounciness: d.bounciness
+        lifetime: d.lifetime
+        opacity: d.opacity
+        fade_type: d.fade_type
+        size: d.size
+        distance_scaling: d.distance_scaling
+        render_type: d.render_type
+        animate_sprites: d.animate_sprites
+        sprite_locations: move sl
+        tint_type: d.tint_type
+        custom_tint: d.custom_tint
+        rotation_type: d.rotation_type
+        registered_particle_hash: d.registered_particle_hash
+        block_hash: d.block_hash
+        is_streak: d.is_streak
+        sprite_slots: move ss
+        sprite_is_rain: move sr
+    }
+}
+
+/// Deep-clones a `Vec<ParticleData>`.
+pub fn clone_particle_list(list: [ParticleData]) -> Vec<ParticleData> {
+    let out: Vec<ParticleData> = Vec.with_capacity<ParticleData>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        out.push(clone_particle_data(list[i]))
+        i += 1u64
+    }
+    out
+}
+
+/// Sanitizes numeric bounds and updates transient hashes/flags (matches `updateTransientVariables`).
+pub fn ParticleData.update_transient(mut d: ParticleData) {
+    d.density = sanitize_f32(d.density, 0.0f32, 1.0f32, 1.0f32)
+    d.wind_strength = sanitize_f32(d.wind_strength, -10.0f32, 10.0f32, 0.1f32)
+    d.storm_wind_strength = sanitize_f32(d.storm_wind_strength, -10.0f32, 10.0f32, 0.5f32)
+    d.gravity = sanitize_f32(d.gravity, -10.0f32, 10.0f32, 0.1f32)
+    d.rotation_amount = sanitize_f32(d.rotation_amount, -20.0f32, 20.0f32, 0.0f32)
+    d.bounciness = sanitize_f32(d.bounciness, 0.0f32, 10.0f32, 0.0f32)
+    d.lifetime = clamp_i32(d.lifetime, 1i32, 72_000i32)
+    d.opacity = sanitize_f32(d.opacity, 0.0f32, 1.0f32, 1.0f32)
+    d.size = sanitize_f32(d.size, 0.01f32, 32.0f32, 0.5f32)
+    d.distance_scaling = sanitize_f32(d.distance_scaling, 0.0f32, 1.0f32, 0.0f32)
+    d.custom_tint = d.custom_tint & 0x00FF_FFFFu32
+    d.precipitation_mask = d.precipitation_mask & (PRECIP_BIT_NONE | PRECIP_BIT_RAIN | PRECIP_BIT_SNOW)
+    if d.sprite_locations.len() == 0u64 {
+        d.sprite_locations.push("particlerain:new_custom_particle")
+    }
+    d.biome_list.compile()
+    d.block_list.compile()
+    d.registered_particle_hash = match normalize_identifier(d.registered_particle_id) {
+        .Some(norm) => prim.id_hash_full(norm),
+        .None => prim.id_hash_full("minecraft:cloud"),
+    }
+    d.block_hash = match normalize_identifier(d.block_id) {
+        .Some(norm) => prim.id_hash_full(norm),
+        .None => 0u64,
+    }
+    d.is_streak = d.id == "streak"
+    d.sprite_is_rain.clear()
+    let i: u64 = 0u64
+    while i < d.sprite_locations.len() {
+        let is_r: bool = match normalize_identifier(d.sprite_locations[i]) {
+            .Some(norm) => is_rain_sprite_untinted_when_disabled(norm),
+            .None => false,
+        }
+        d.sprite_is_rain.push(is_r)
+        i += 1u64
+    }
+}
+
+/// Finds the index of `id` in `list`, or `.None`.
+pub fn find_particle_idx(list: [ParticleData], id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i].id == id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn numbered_sprites(prefix: str, count: u32) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity<str>(count.to_u64())
+    let i: u32 = 0u32
+    while i < count {
+        out.push("${prefix}${i}")
+        i += 1u32
+    }
+    out
+}
+
+priv fn sand_blocks_with_sandstone() -> Whitelist {
+    Whitelist.from_entries(true, [
+        "#minecraft:camel_sand_step_sound_blocks",
+        "#minecraft:sand",
+        "#minecraft:terracotta",
+        "#c:sandstone_blocks",
+        "minecraft:coarse_dirt",
+    ])
+}
+
+/// Returns the exact 16 upstream `v4.0.5` `assets/particlerain/particles.json` definitions
+/// in declaration order (used before `DATA_DOMAIN_CLIENT` is mounted and in `SimHost`).
+pub fn default_pack_particles() -> Vec<ParticleData> {
+    let out: Vec<ParticleData> = Vec.with_capacity<ParticleData>(16u64)
+
+    // 1. rain
+    let rain: ParticleData = ParticleData.defaults()
+    rain.id = "rain"
+    rain.gravity = 0.9f32
+    rain.wind_strength = 0.4f32
+    rain.storm_wind_strength = 0.8f32
+    rain.size = 0.75f32
+    rain.sprite_locations = numbered_sprites("particlerain:rain_", 16u32)
+    rain.tint_type = .Water
+    rain.rotation_type = .RelativeVelocity
+    rain.update_transient()
+    out.push(move rain)
+
+    // 2. heavy_rain
+    let hrain: ParticleData = ParticleData.defaults()
+    hrain.id = "heavy_rain"
+    hrain.gravity = 1.0f32
+    hrain.weather = .OnlyDuringStormyWeather
+    hrain.wind_strength = 0.4f32
+    hrain.storm_wind_strength = 0.8f32
+    hrain.size = 0.75f32
+    hrain.sprite_locations = numbered_sprites("particlerain:heavy_rain_", 4u32)
+    hrain.tint_type = .Water
+    hrain.rotation_type = .RelativeVelocity
+    hrain.update_transient()
+    out.push(move hrain)
+
+    // 3. snow
+    let snow: ParticleData = ParticleData.defaults()
+    snow.id = "snow"
+    snow.density = 0.5f32
+    snow.precipitation_mask = PRECIP_BIT_SNOW
+    snow.gravity = 0.05f32
+    snow.wind_strength = 0.01f32
+    snow.storm_wind_strength = 0.1f32
+    snow.rotation_amount = 0.4f32
+    snow.size = 0.75f32
+    snow.sprite_locations = numbered_sprites("particlerain:snow_", 16u32)
+    snow.update_transient()
+    out.push(move snow)
+
+    // 4. heavy_snow
+    let hsnow: ParticleData = ParticleData.defaults()
+    hsnow.id = "heavy_snow"
+    hsnow.density = 0.4f32
+    hsnow.precipitation_mask = PRECIP_BIT_SNOW
+    hsnow.weather = .OnlyDuringStormyWeather
+    hsnow.gravity = 0.1f32
+    hsnow.wind_strength = 0.01f32
+    hsnow.storm_wind_strength = 0.1f32
+    hsnow.rotation_amount = 0.4f32
+    hsnow.size = 0.75f32
+    hsnow.sprite_locations = numbered_sprites("particlerain:heavy_snow_", 4u32)
+    hsnow.update_transient()
+    out.push(move hsnow)
+
+    // 5. dust
+    let dust: ParticleData = ParticleData.defaults()
+    dust.id = "dust"
+    dust.precipitation_mask = PRECIP_BIT_NONE
+    dust.block_list = sand_blocks_with_sandstone()
+    dust.biome_list = Whitelist.from_entries(true, ["#c:in_overworld"])
+    dust.gravity = 0.1f32
+    dust.wind_strength = 0.7f32
+    dust.storm_wind_strength = 1.0f32
+    dust.rotation_amount = 0.1f32
+    dust.size = 0.25f32
+    dust.sprite_locations = ["minecraft:generic_0", "minecraft:generic_1", "minecraft:generic_2"]
+    dust.tint_type = .Map
+    dust.update_transient()
+    out.push(move dust)
+
+    // 6. skittering_dust
+    let sdust: ParticleData = ParticleData.defaults()
+    sdust.id = "skittering_dust"
+    sdust.density = 0.2f32
+    sdust.precipitation_mask = PRECIP_BIT_NONE
+    sdust.block_list = sand_blocks_with_sandstone()
+    sdust.biome_list = Whitelist.from_entries(true, ["#c:in_overworld"])
+    sdust.spawn_pos = .BlockTop
+    sdust.gravity = 0.5f32
+    sdust.wind_strength = 0.8f32
+    sdust.storm_wind_strength = 1.0f32
+    sdust.bounciness = 0.15f32
+    sdust.rotation_amount = 1.0f32
+    sdust.lifetime = 60i32
+    sdust.size = 0.2f32
+    sdust.render_type = .Opaque
+    sdust.sprite_locations = ["minecraft:generic_0", "minecraft:generic_1", "minecraft:generic_2"]
+    sdust.tint_type = .Map
+    sdust.update_transient()
+    out.push(move sdust)
+
+    // 7. splatter
+    let spl: ParticleData = ParticleData.defaults()
+    spl.id = "splatter"
+    spl.particle_style = .Registered
+    spl.registered_particle_id = "minecraft:rain"
+    spl.block_list = Whitelist.from_entries(false, ["minecraft:lava"])
+    spl.spawn_pos = .BlockTop
+    spl.wind_strength = 0.1f32
+    spl.storm_wind_strength = 0.2f32
+    spl.update_transient()
+    out.push(move spl)
+
+    // 8. ripple
+    let rip: ParticleData = ParticleData.defaults()
+    rip.id = "ripple"
+    rip.particle_style = .Custom
+    rip.gravity = 0.0f32
+    rip.wind_strength = 0.0f32
+    rip.storm_wind_strength = 0.0f32
+    rip.block_list = Whitelist.from_entries(true, ["minecraft:water", "puddleflood:puddle"])
+    rip.spawn_pos = .BlockTop
+    rip.animate_sprites = true
+    rip.sprite_locations = numbered_sprites("particlerain:ripple_", 8u32)
+    rip.rotation_type = .Horizontal
+    rip.render_type = .Translucent
+    rip.size = 0.25f32
+    rip.fade_type = .Out
+    rip.lifetime = 7i32
+    rip.tint_type = .Water
+    rip.update_transient()
+    out.push(move rip)
+
+    // 9. smoke
+    let smk: ParticleData = ParticleData.defaults()
+    smk.id = "smoke"
+    smk.particle_style = .Registered
+    smk.registered_particle_id = "minecraft:smoke"
+    smk.block_list = Whitelist.from_entries(true, ["#minecraft:strider_warm_blocks", "#minecraft:infiniburn_overworld"])
+    smk.needs_sky_access = true
+    smk.spawn_pos = .BlockTop
+    smk.update_transient()
+    out.push(move smk)
+
+    // 10. streak
+    let stk: ParticleData = ParticleData.defaults()
+    stk.id = "streak"
+    stk.density = 0.2f32
+    stk.block_list = Whitelist.from_entries(true, ["#minecraft:impermeable", "#c:glass_panes", "#minecraft:mineable/pickaxe"])
+    stk.spawn_pos = .BlockSides
+    stk.sprite_locations = ["particlerain:streak"]
+    stk.size = 0.5f32
+    stk.wind_strength = 0.0f32
+    stk.storm_wind_strength = 0.0f32
+    stk.opacity = 0.9f32
+    stk.tint_type = .Water
+    stk.rotation_type = .Vertical
+    stk.update_transient()
+    out.push(move stk)
+
+    // 11. shrub
+    let shr: ParticleData = ParticleData.defaults()
+    shr.id = "shrub"
+    shr.particle_style = .BlockModel
+    shr.block_id = "minecraft:dead_bush"
+    shr.density = 0.01f32
+    shr.bounciness = 0.15f32
+    shr.gravity = 0.5f32
+    shr.wind_strength = 0.4f32
+    shr.rotation_amount = 1.0f32
+    shr.size = 1.0f32
+    shr.precipitation_mask = PRECIP_BIT_NONE
+    shr.block_list = Whitelist.from_entries(true, [
+        "#minecraft:camel_sand_step_sound_blocks",
+        "#minecraft:sand",
+        "#minecraft:terracotta",
+        "minecraft:coarse_dirt",
+    ])
+    shr.biome_list = Whitelist.from_entries(true, ["#c:in_overworld"])
+    shr.spawn_pos = .WorldSurface
+    shr.update_transient()
+    out.push(move shr)
+
+    // 12. fog_after_rain
+    let far: ParticleData = ParticleData.defaults()
+    far.id = "fog_after_rain"
+    far.density = 0.5f32
+    far.gravity = 0.0f32
+    far.wind_strength = 0.0f32
+    far.storm_wind_strength = 0.0f32
+    far.weather = .AfterWeather
+    far.biome_list = Whitelist.from_entries(false, ["minecraft:plains", "minecraft:meadow", "#c:is_windswept"])
+    far.block_list = Whitelist.from_entries(true, ["#minecraft:dirt", "#minecraft:substrate_overworld"])
+    far.spawn_pos = .WorldSurface
+    far.sprite_locations = ["particlerain:fog_translucent"]
+    far.rotation_type = .Horizontal
+    far.render_type = .Blended
+    far.size = 2.0f32
+    far.distance_scaling = 0.1f32
+    far.fade_type = .InAndOut
+    far.lifetime = 250i32
+    far.tint_type = .Fog
+    far.update_transient()
+    out.push(move far)
+
+    // 13. vertical_fog_after_rain
+    let vfar: ParticleData = ParticleData.defaults()
+    vfar.id = "vertical_fog_after_rain"
+    vfar.density = 0.5f32
+    vfar.weather = .AfterWeather
+    vfar.biome_list = Whitelist.from_entries(false, ["minecraft:plains", "minecraft:meadow", "#c:is_windswept"])
+    vfar.block_list = Whitelist.from_entries(true, ["#minecraft:substrate_overworld", "#minecraft:dirt"])
+    vfar.spawn_pos = .WorldSurface
+    vfar.gravity = 0.0f32
+    vfar.wind_strength = 0.0f32
+    vfar.storm_wind_strength = 0.0f32
+    vfar.rotation_amount = 0.0f32
+    vfar.bounciness = 0.0f32
+    vfar.lifetime = 250i32
+    vfar.opacity = 1.0f32
+    vfar.fade_type = .InAndOut
+    vfar.size = 2.0f32
+    vfar.distance_scaling = 0.1f32
+    vfar.render_type = .Blended
+    vfar.sprite_locations = ["particlerain:horizontal_fog"]
+    vfar.tint_type = .Fog
+    vfar.rotation_type = .Vertical
+    vfar.update_transient()
+    out.push(move vfar)
+
+    // 14. fog
+    let fog: ParticleData = ParticleData.defaults()
+    fog.id = "fog"
+    fog.density = 0.5f32
+    fog.gravity = 0.0f32
+    fog.wind_strength = 0.0f32
+    fog.storm_wind_strength = 0.0f32
+    fog.weather = .Always
+    fog.biome_list = Whitelist.from_entries(true, ["#c:is_wet", "#c:is_spooky", "#c:climate_wet"])
+    fog.block_list = Whitelist.from_entries(true, ["#minecraft:dirt", "#minecraft:substrate_overworld"])
+    fog.spawn_pos = .WorldSurface
+    fog.sprite_locations = ["particlerain:fog_translucent"]
+    fog.rotation_type = .Horizontal
+    fog.render_type = .Blended
+    fog.size = 2.0f32
+    fog.distance_scaling = 0.1f32
+    fog.fade_type = .InAndOut
+    fog.lifetime = 250i32
+    fog.tint_type = .Fog
+    fog.update_transient()
+    out.push(move fog)
+
+    // 15. vertical_fog
+    let vfog: ParticleData = ParticleData.defaults()
+    vfog.id = "vertical_fog"
+    vfog.enabled = true
+    vfog.density = 0.5f32
+    vfog.weather = .Always
+    vfog.biome_list = Whitelist.from_entries(true, ["#c:is_wet", "#c:is_spooky", "#c:climate_wet"])
+    vfog.block_list = Whitelist.from_entries(true, ["#minecraft:substrate_overworld", "#minecraft:dirt"])
+    vfog.spawn_pos = .WorldSurface
+    vfog.gravity = 0.0f32
+    vfog.wind_strength = 0.0f32
+    vfog.storm_wind_strength = 0.0f32
+    vfog.rotation_amount = 0.0f32
+    vfog.bounciness = 0.0f32
+    vfog.lifetime = 250i32
+    vfog.opacity = 1.0f32
+    vfog.fade_type = .InAndOut
+    vfog.size = 2.0f32
+    vfog.distance_scaling = 0.1f32
+    vfog.render_type = .Blended
+    vfog.sprite_locations = ["particlerain:horizontal_fog"]
+    vfog.tint_type = .Fog
+    vfog.rotation_type = .Vertical
+    vfog.update_transient()
+    out.push(move vfog)
+
+    // 16. dust_haze
+    let dh: ParticleData = ParticleData.defaults()
+    dh.id = "dust_haze"
+    dh.enabled = true
+    dh.lifetime = 100i32
+    dh.gravity = 0.1f32
+    dh.wind_strength = 0.5f32
+    dh.storm_wind_strength = 0.8f32
+    dh.rotation_amount = 0.1f32
+    dh.opacity = 0.4f32
+    dh.size = 0.4f32
+    dh.distance_scaling = 1.0f32
+    dh.sprite_locations = ["particlerain:fog_dithered"]
+    dh.rotation_type = .CopyCamera
+    dh.precipitation_mask = PRECIP_BIT_NONE
+    dh.block_list = sand_blocks_with_sandstone()
+    dh.biome_list = Whitelist.from_entries(true, ["#c:in_overworld"])
+    dh.spawn_pos = .WorldSurface
+    dh.bounciness = 0.15f32
+    dh.tint_type = .Map
+    dh.update_transient()
+    out.push(move dh)
+
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounded, panic-free JSON parser for `particles.json` (partial-field merge)
+// ---------------------------------------------------------------------------
+
+priv struct JsonCur {
+    pub pos: u64
+}
+
+priv fn jc_skip_ws(src: [u8], mut c: JsonCur) {
+    while c.pos < src.len() {
+        let b: u8 = src[c.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            c.pos += 1u64
+        } else {
+            return
+        }
+    }
+}
+
+priv fn jc_peek(src: [u8], mut c: JsonCur) -> u8 {
+    jc_skip_ws(src, mut c)
+    if c.pos < src.len() { src[c.pos] } else { 0u8 }
+}
+
+priv fn jc_expect(src: [u8], mut c: JsonCur, ch: u8) -> bool {
+    if jc_peek(src, mut c) != ch {
+        return false
+    }
+    c.pos += 1u64
+    true
+}
+
+priv fn jc_match_lit(src: [u8], mut c: JsonCur, lit: str) -> bool {
+    jc_skip_ws(src, mut c)
+    if c.pos + lit.len() > src.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < lit.len() {
+        if src[c.pos + i] != lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    c.pos += lit.len()
+    true
+}
+
+priv fn jc_hex4(src: [u8], at: u64) -> Option<u32> {
+    if at + 4u64 > src.len() { return .None }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b: u8 = src[at + i]
+        let d: u32 = if b >= 48u8 && b <= 57u8 { (b - 48u8).to_u32() }
+            else if b >= 65u8 && b <= 70u8 { (b - 65u8 + 10u8).to_u32() }
+            else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_u32() }
+            else { return .None }
+        acc = (acc << 4u32) | d
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn jc_push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp >= 0xD800u32 && cp <= 0xDFFFu32 {
+        out.push_byte(0xEFu8)
+        out.push_byte(0xBFu8)
+        out.push_byte(0xBDu8)
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+}
+
+priv fn jc_read_string(src: [u8], mut c: JsonCur) -> Option<str> {
+    if !jc_expect(src, mut c, 34u8) { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    while c.pos < src.len() {
+        let b: u8 = src[c.pos]
+        c.pos += 1u64
+        if b == 34u8 {
+            return try {
+                .Some(out.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+        }
+        if b == 92u8 {
+            if c.pos >= src.len() { return .None }
+            let e: u8 = src[c.pos]
+            c.pos += 1u64
+            if e == 34u8 || e == 92u8 || e == 47u8 { out.push_byte(e) }
+            else if e == 110u8 { out.push_byte(10u8) }
+            else if e == 114u8 { out.push_byte(13u8) }
+            else if e == 116u8 { out.push_byte(9u8) }
+            else if e == 98u8 { out.push_byte(8u8) }
+            else if e == 102u8 { out.push_byte(12u8) }
+            else if e == 117u8 {
+                let .Some(cp) = jc_hex4(src, c.pos) else { return .None }
+                c.pos += 4u64
+                jc_push_utf8(mut out, cp)
+            } else {
+                return .None
+            }
+        } else if b < 0x20u8 {
+            return .None
+        } else {
+            out.push_byte(b)
+        }
+        if out.len() > 4096u64 {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn jc_read_bool(src: [u8], mut c: JsonCur) -> Option<bool> {
+    let p: u8 = jc_peek(src, mut c)
+    if p == 116u8 && jc_match_lit(src, mut c, "true") { .Some(true) }
+    else if p == 102u8 && jc_match_lit(src, mut c, "false") { .Some(false) }
+    else { .None }
+}
+
+priv fn jc_read_f64(src: [u8], mut c: JsonCur) -> Option<f64> {
+    jc_skip_ws(src, mut c)
+    let start: u64 = c.pos
+    while c.pos < src.len() {
+        let b: u8 = src[c.pos]
+        let ok: bool = (b >= 48u8 && b <= 57u8)
+            || b == 45u8 || b == 43u8 || b == 46u8 || b == 101u8 || b == 69u8
+        if ok { c.pos += 1u64 } else { break }
+    }
+    if c.pos == start || c.pos - start > 64u64 {
+        return .None
+    }
+    let s: str = try {
+        std.text.from_utf8_slice(src[start..c.pos])?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    let v: f64 = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(v) { .None } else { .Some(v) }
+}
+
+priv fn jc_skip_value(src: [u8], mut c: JsonCur, depth: u32) -> bool {
+    if depth > MAX_JSON_DEPTH { return false }
+    let p: u8 = jc_peek(src, mut c)
+    if p == 34u8 {
+        return jc_read_string(src, mut c).is_some()
+    }
+    if p == 116u8 { return jc_match_lit(src, mut c, "true") }
+    if p == 102u8 { return jc_match_lit(src, mut c, "false") }
+    if p == 110u8 { return jc_match_lit(src, mut c, "null") }
+    if p == 123u8 {
+        c.pos += 1u64
+        if jc_peek(src, mut c) == 125u8 { c.pos += 1u64; return true }
+        while c.pos < src.len() {
+            if jc_read_string(src, mut c).is_none() { return false }
+            if !jc_expect(src, mut c, 58u8) { return false }
+            if !jc_skip_value(src, mut c, depth + 1u32) { return false }
+            let sep: u8 = jc_peek(src, mut c)
+            if sep == 44u8 { c.pos += 1u64 }
+            else if sep == 125u8 { c.pos += 1u64; return true }
+            else { return false }
+        }
+        return false
+    }
+    if p == 91u8 {
+        c.pos += 1u64
+        if jc_peek(src, mut c) == 93u8 { c.pos += 1u64; return true }
+        while c.pos < src.len() {
+            if !jc_skip_value(src, mut c, depth + 1u32) { return false }
+            let sep: u8 = jc_peek(src, mut c)
+            if sep == 44u8 { c.pos += 1u64 }
+            else if sep == 93u8 { c.pos += 1u64; return true }
+            else { return false }
+        }
+        return false
+    }
+    jc_read_f64(src, mut c).is_some()
+}
+
+priv fn jc_read_str_array(src: [u8], mut c: JsonCur) -> Option<Vec<str>> {
+    if !jc_expect(src, mut c, 91u8) { return .None }
+    let out: Vec<str> = Vec.new<str>()
+    if jc_peek(src, mut c) == 93u8 {
+        c.pos += 1u64
+        return .Some(move out)
+    }
+    while c.pos < src.len() {
+        let .Some(s) = jc_read_string(src, mut c) else { return .None }
+        if out.len() < MAX_LIST_ENTRIES {
+            out.push(move s)
+        }
+        let sep: u8 = jc_peek(src, mut c)
+        if sep == 44u8 { c.pos += 1u64 }
+        else if sep == 93u8 { c.pos += 1u64; return .Some(move out) }
+        else { return .None }
+    }
+    .None
+}
+
+priv fn jc_read_whitelist(src: [u8], mut c: JsonCur, depth: u32) -> Option<Whitelist> {
+    if !jc_expect(src, mut c, 123u8) { return .None }
+    let is_wl: bool = true
+    let entries: Vec<str> = Vec.new<str>()
+    if jc_peek(src, mut c) == 125u8 {
+        c.pos += 1u64
+        return .Some(Whitelist.from_entries(is_wl, move entries))
+    }
+    while c.pos < src.len() {
+        let .Some(k) = jc_read_string(src, mut c) else { return .None }
+        if !jc_expect(src, mut c, 58u8) { return .None }
+        if jc_peek(src, mut c) == 110u8 {
+            if !jc_match_lit(src, mut c, "null") { return .None }
+        } else if k == "isWhitelist" {
+            let .Some(b) = jc_read_bool(src, mut c) else { return .None }
+            is_wl = b
+        } else if k == "entries" {
+            let .Some(arr) = jc_read_str_array(src, mut c) else { return .None }
+            entries = move arr
+        } else {
+            if !jc_skip_value(src, mut c, depth + 1u32) { return .None }
+        }
+        let sep: u8 = jc_peek(src, mut c)
+        if sep == 44u8 { c.pos += 1u64 }
+        else if sep == 125u8 {
+            c.pos += 1u64
+            return .Some(Whitelist.from_entries(is_wl, move entries))
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// Applies one JSON object of partial `ParticleData` fields onto `dst`.
+/// Returns `.Some(field_count)` (where `0` means `{}` empty object, skipped per upstream),
+/// or `.None` on syntax error.
+priv fn jc_merge_particle_obj(src: [u8], mut c: JsonCur, mut dst: ParticleData) -> Option<u32> {
+    if !jc_expect(src, mut c, 123u8) { return .None }
+    if jc_peek(src, mut c) == 125u8 {
+        c.pos += 1u64
+        return .Some(0u32)
+    }
+    let fields: u32 = 0u32
+    while c.pos < src.len() {
+        let .Some(k) = jc_read_string(src, mut c) else { return .None }
+        if !jc_expect(src, mut c, 58u8) { return .None }
+        fields += 1u32
+        if jc_peek(src, mut c) == 110u8 {
+            if !jc_match_lit(src, mut c, "null") { return .None }
+        } else if k == "particleStyle" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if particle_style_from_str(s) is .Some(v) { dst.particle_style = v }
+        } else if k == "registeredParticleId" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            dst.registered_particle_id = move s
+        } else if k == "blockId" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            dst.block_id = move s
+        } else if k == "enabled" {
+            let .Some(b) = jc_read_bool(src, mut c) else { return .None }
+            dst.enabled = b
+        } else if k == "density" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.density = v.to_f32()
+        } else if k == "weather" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if weather_from_str(s) is .Some(v) { dst.weather = v }
+        } else if k == "precipitation" {
+            let .Some(arr) = jc_read_str_array(src, mut c) else { return .None }
+            let mask: u8 = 0u8
+            let i: u64 = 0u64
+            while i < arr.len() {
+                if precip_from_str(arr[i]) is .Some(pr) {
+                    mask = mask | precip_bit(pr)
+                }
+                i += 1u64
+            }
+            dst.precipitation_mask = mask
+        } else if k == "biomeList" {
+            let .Some(wl) = jc_read_whitelist(src, mut c, 2u32) else { return .None }
+            dst.biome_list = move wl
+        } else if k == "blockList" {
+            let .Some(wl) = jc_read_whitelist(src, mut c, 2u32) else { return .None }
+            dst.block_list = move wl
+        } else if k == "needsSkyAccess" {
+            let .Some(b) = jc_read_bool(src, mut c) else { return .None }
+            dst.needs_sky_access = b
+        } else if k == "spawnPos" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if spawn_pos_from_str(s) is .Some(v) { dst.spawn_pos = v }
+        } else if k == "windStrength" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.wind_strength = v.to_f32()
+        } else if k == "stormWindStrength" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.storm_wind_strength = v.to_f32()
+        } else if k == "gravity" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.gravity = v.to_f32()
+        } else if k == "rotationAmount" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.rotation_amount = v.to_f32()
+        } else if k == "bounciness" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.bounciness = v.to_f32()
+        } else if k == "lifetime" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            let clamped: f64 = if v < 1.0f64 { 1.0f64 } else if v > 72000.0f64 { 72000.0f64 } else { v }
+            dst.lifetime = clamped.to_i32()
+        } else if k == "opacity" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.opacity = v.to_f32()
+        } else if k == "fadeType" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if fade_type_from_str(s) is .Some(v) { dst.fade_type = v }
+        } else if k == "size" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.size = v.to_f32()
+        } else if k == "distanceScaling" {
+            let .Some(v) = jc_read_f64(src, mut c) else { return .None }
+            dst.distance_scaling = v.to_f32()
+        } else if k == "renderType" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if render_type_from_str(s) is .Some(v) { dst.render_type = v }
+        } else if k == "animateSprites" {
+            let .Some(b) = jc_read_bool(src, mut c) else { return .None }
+            dst.animate_sprites = b
+        } else if k == "spriteLocations" {
+            let .Some(arr) = jc_read_str_array(src, mut c) else { return .None }
+            dst.sprite_locations = move arr
+        } else if k == "tintType" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if tint_type_from_str(s) is .Some(v) { dst.tint_type = v }
+        } else if k == "customTint" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if parse_color_hex(s) is .Some(rgb) { dst.custom_tint = rgb }
+        } else if k == "rotationType" {
+            let .Some(s) = jc_read_string(src, mut c) else { return .None }
+            if rotation_type_from_str(s) is .Some(v) { dst.rotation_type = v }
+        } else {
+            if !jc_skip_value(src, mut c, 2u32) { return .None }
+        }
+        let sep: u8 = jc_peek(src, mut c)
+        if sep == 44u8 { c.pos += 1u64 }
+        else if sep == 125u8 { c.pos += 1u64; return .Some(fields) }
+        else { return .None }
+    }
+    .None
+}
+
+/// Parses a `particles.json` object and merges its entries into `dest` atomically
+/// (matching upstream `ParticleLoader.deserializeParticles`: existing IDs merge
+/// provided fields, new IDs merge over `ParticleData.defaults()`, empty `{}` is skipped).
+/// Returns `false` without mutating `dest` when `src` is malformed or oversized.
+pub fn merge_particles_json(src: [u8], mut dest: Vec<ParticleData>) -> bool {
+    if src.len() == 0u64 || src.len() > MAX_PARTICLE_JSON_BYTES {
+        return false
+    }
+    let c: JsonCur = JsonCur { pos: 0u64 }
+    if !jc_expect(src, mut c, 123u8) {
+        return false
+    }
+    if jc_peek(src, mut c) == 125u8 {
+        c.pos += 1u64
+        return jc_peek(src, mut c) == 0u8
+    }
+    let staged: Vec<ParticleData> = clone_particle_list(dest.view_of())
+    while c.pos < src.len() {
+        let .Some(id) = jc_read_string(src, mut c) else { return false }
+        if !jc_expect(src, mut c, 58u8) { return false }
+        if jc_peek(src, mut c) == 110u8 {
+            if !jc_match_lit(src, mut c, "null") { return false }
+        } else {
+            let existing: Option<u64> = find_particle_idx(staged.view_of(), id)
+            let base: ParticleData = match existing {
+                .Some(idx) => clone_particle_data(staged[idx]),
+                .None => ParticleData.defaults(),
+            }
+            base.id = id.clone()
+            let .Some(nfields) = jc_merge_particle_obj(src, mut c, mut base) else { return false }
+            if nfields > 0u32 && id.len() > 0u64 && id.len() <= 128u64 {
+                base.update_transient()
+                match existing {
+                    .Some(idx) => { staged[idx] = move base },
+                    .None => {
+                        if staged.len() < MAX_PARTICLE_DEFS {
+                            staged.push(move base)
+                        }
+                    },
+                }
+            }
+        }
+        let sep: u8 = jc_peek(src, mut c)
+        if sep == 44u8 {
+            c.pos += 1u64
+        } else if sep == 125u8 {
+            c.pos += 1u64
+            if jc_peek(src, mut c) != 0u8 {
+                return false
+            }
+            dest = move staged
+            return true
+        } else {
+            return false
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Diff-only JSON encoder (upstream `ParticleLoader.isolateCustomizedValues`)
+// ---------------------------------------------------------------------------
+
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b >= 0x20u8 {
+            let end: u64 = if b < 0x80u8 { i + 1u64 }
+                else if (b & 0xE0u8) == 0xC0u8 { i + 2u64 }
+                else if (b & 0xF0u8) == 0xE0u8 { i + 3u64 }
+                else { i + 4u64 }
+            if end <= s.len() {
+                out.push(s[i..end])
+                i = end
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out.push("\"")
+}
+
+priv fn push_json_sep(mut out: str, mut first: bool) {
+    if !first { out.push(",") }
+    first = false
+}
+
+priv fn push_json_key(mut out: str, mut first: bool, k: str) {
+    push_json_sep(mut out, mut first)
+    push_json_str(mut out, k)
+    out.push(":")
+}
+
+priv fn push_json_str_arr(mut out: str, arr: [str]) {
+    out.push("[")
+    let i: u64 = 0u64
+    while i < arr.len() {
+        if i > 0u64 { out.push(",") }
+        push_json_str(mut out, arr[i])
+        i += 1u64
+    }
+    out.push("]")
+}
+
+priv fn push_json_whitelist(mut out: str, wl: Whitelist) {
+    out.push("{\"entries\":")
+    push_json_str_arr(mut out, wl.entries.view_of())
+    out.push(",\"isWhitelist\":")
+    out.push(if wl.is_whitelist { "true" } else { "false" })
+    out.push("}")
+}
+
+priv fn push_json_precip(mut out: str, mask: u8) {
+    out.push("[")
+    let f: bool = true
+    if (mask & PRECIP_BIT_NONE) != 0u8 { push_json_sep(mut out, mut f); out.push("\"NONE\"") }
+    if (mask & PRECIP_BIT_RAIN) != 0u8 { push_json_sep(mut out, mut f); out.push("\"RAIN\"") }
+    if (mask & PRECIP_BIT_SNOW) != 0u8 { push_json_sep(mut out, mut f); out.push("\"SNOW\"") }
+    out.push("]")
+}
+
+priv fn f32_diff(a: f32, b: f32) -> bool {
+    let d: f32 = if a > b { a - b } else { b - a }
+    d > 0.00005f32
+}
+
+priv fn encode_particle_diff_body(d: ParticleData, move def: Option<ParticleData>) -> str {
+    let out: str = ""
+    let f: bool = true
+    let all: bool = def.is_none()
+    let base: ParticleData = match def {
+        .Some(b) => b,
+        .None => ParticleData.defaults(),
+    }
+    if all || d.particle_style != base.particle_style {
+        push_json_key(mut out, mut f, "particleStyle")
+        push_json_str(mut out, particle_style_name(d.particle_style))
+    }
+    if all || d.registered_particle_id != base.registered_particle_id {
+        push_json_key(mut out, mut f, "registeredParticleId")
+        push_json_str(mut out, d.registered_particle_id)
+    }
+    if all || d.block_id != base.block_id {
+        push_json_key(mut out, mut f, "blockId")
+        push_json_str(mut out, d.block_id)
+    }
+    if all || d.enabled != base.enabled {
+        push_json_key(mut out, mut f, "enabled")
+        out.push(if d.enabled { "true" } else { "false" })
+    }
+    if all || f32_diff(d.density, base.density) {
+        push_json_key(mut out, mut f, "density")
+        out.push(format_f32_4dp(d.density))
+    }
+    if all || d.weather != base.weather {
+        push_json_key(mut out, mut f, "weather")
+        push_json_str(mut out, weather_name(d.weather))
+    }
+    if all || d.precipitation_mask != base.precipitation_mask {
+        push_json_key(mut out, mut f, "precipitation")
+        push_json_precip(mut out, d.precipitation_mask)
+    }
+    if all || !whitelist_eq(d.biome_list, base.biome_list) {
+        push_json_key(mut out, mut f, "biomeList")
+        push_json_whitelist(mut out, d.biome_list)
+    }
+    if all || !whitelist_eq(d.block_list, base.block_list) {
+        push_json_key(mut out, mut f, "blockList")
+        push_json_whitelist(mut out, d.block_list)
+    }
+    if all || d.needs_sky_access != base.needs_sky_access {
+        push_json_key(mut out, mut f, "needsSkyAccess")
+        out.push(if d.needs_sky_access { "true" } else { "false" })
+    }
+    if all || d.spawn_pos != base.spawn_pos {
+        push_json_key(mut out, mut f, "spawnPos")
+        push_json_str(mut out, spawn_pos_name(d.spawn_pos))
+    }
+    if all || f32_diff(d.wind_strength, base.wind_strength) {
+        push_json_key(mut out, mut f, "windStrength")
+        out.push(format_f32_4dp(d.wind_strength))
+    }
+    if all || f32_diff(d.storm_wind_strength, base.storm_wind_strength) {
+        push_json_key(mut out, mut f, "stormWindStrength")
+        out.push(format_f32_4dp(d.storm_wind_strength))
+    }
+    if all || f32_diff(d.gravity, base.gravity) {
+        push_json_key(mut out, mut f, "gravity")
+        out.push(format_f32_4dp(d.gravity))
+    }
+    if all || f32_diff(d.rotation_amount, base.rotation_amount) {
+        push_json_key(mut out, mut f, "rotationAmount")
+        out.push(format_f32_4dp(d.rotation_amount))
+    }
+    if all || f32_diff(d.bounciness, base.bounciness) {
+        push_json_key(mut out, mut f, "bounciness")
+        out.push(format_f32_4dp(d.bounciness))
+    }
+    if all || d.lifetime != base.lifetime {
+        push_json_key(mut out, mut f, "lifetime")
+        out.push(format_i32_cfg(d.lifetime))
+    }
+    if all || f32_diff(d.opacity, base.opacity) {
+        push_json_key(mut out, mut f, "opacity")
+        out.push(format_f32_4dp(d.opacity))
+    }
+    if all || d.fade_type != base.fade_type {
+        push_json_key(mut out, mut f, "fadeType")
+        push_json_str(mut out, fade_type_name(d.fade_type))
+    }
+    if all || f32_diff(d.size, base.size) {
+        push_json_key(mut out, mut f, "size")
+        out.push(format_f32_4dp(d.size))
+    }
+    if all || f32_diff(d.distance_scaling, base.distance_scaling) {
+        push_json_key(mut out, mut f, "distanceScaling")
+        out.push(format_f32_4dp(d.distance_scaling))
+    }
+    if all || d.render_type != base.render_type {
+        push_json_key(mut out, mut f, "renderType")
+        push_json_str(mut out, render_type_name(d.render_type))
+    }
+    if all || d.animate_sprites != base.animate_sprites {
+        push_json_key(mut out, mut f, "animateSprites")
+        out.push(if d.animate_sprites { "true" } else { "false" })
+    }
+    if all || !str_vec_eq(d.sprite_locations.view_of(), base.sprite_locations.view_of()) {
+        push_json_key(mut out, mut f, "spriteLocations")
+        push_json_str_arr(mut out, d.sprite_locations.view_of())
+    }
+    if all || d.tint_type != base.tint_type {
+        push_json_key(mut out, mut f, "tintType")
+        push_json_str(mut out, tint_type_name(d.tint_type))
+    }
+    if all || d.custom_tint != base.custom_tint {
+        push_json_key(mut out, mut f, "customTint")
+        push_json_str(mut out, format_color_hex(d.custom_tint))
+    }
+    if all || d.rotation_type != base.rotation_type {
+        push_json_key(mut out, mut f, "rotationType")
+        push_json_str(mut out, rotation_type_name(d.rotation_type))
+    }
+    out
+}
+
+/// Encodes only customized fields (and full objects for user-added particles) as
+/// upstream-compatible `particles.json` (matches `ParticleLoader.saveCustomParticles`).
+pub fn encode_custom_particles_json(particles: [ParticleData], pack_particles: [ParticleData]) -> str {
+    let out: str = "{"
+    let first: bool = true
+    let i: u64 = 0u64
+    while i < particles.len() {
+        let def_opt: Option<ParticleData> = match find_particle_idx(pack_particles, particles[i].id) {
+            .Some(pi) => .Some(clone_particle_data(pack_particles[pi])),
+            .None => .None,
+        }
+        let body: str = encode_particle_diff_body(particles[i], move def_opt)
+        if body.len() > 0u64 {
+            push_json_key(mut out, mut first, particles[i].id)
+            out.push("{")
+            out.push(body)
+            out.push("}")
+        }
+        i += 1u64
+    }
+    out.push("}")
+    out
+}
+
+/// Reads all stacked layers of `particlerain:particles.json` from `DATA_DOMAIN_CLIENT`
+/// (bottom-to-top, matching `ResourceManager.getResourceStack`). Returns `(list, layers_loaded)`.
+/// When zero layers are available (e.g. before resource load or in `SimHost`), returns
+/// `(default_pack_particles(), 0)`.
+pub fn load_pack_particles_from_resources() -> (Vec<ParticleData>, u32) needs { marrow.Data, marrow.Core } {
+    let list: Vec<ParticleData> = Vec.new<ParticleData>()
+    let loaded: u32 = 0u32
+    let layer: u32 = 0u32
+    while layer < MAX_PARTICLE_JSON_LAYERS {
+        let empty: [u8; 0] = []
+        let total: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, "particlerain:particles.json", layer, mut empty)
+        if total < 0i64 {
+            break
+        }
+        if total > 0i64 && total.to_u64() <= MAX_PARTICLE_JSON_BYTES {
+            let buf: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+            let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_CLIENT, "particlerain:particles.json", layer, mut buf)
+            if got > 0i64 && got.to_u64() == buf.len() {
+                if merge_particles_json(buf.view_of(), mut list) {
+                    loaded += 1u32
+                } else {
+                    marrow.Core.log(marrow.LogLevel.Warn, "Invalid particlerain:particles.json at resource stack layer ${layer}")
+                }
+            }
+        }
+        layer += 1u32
+    }
+    if loaded == 0u32 || list.len() == 0u64 {
+        return (default_pack_particles(), 0u32)
+    }
+    (move list, loaded)
+}
+
+// ---------------------------------------------------------------------------
+// Scalar formatting & parsing + `.bcfg` persistence
+// ---------------------------------------------------------------------------
+
+/// Formats a boolean for `.bcfg`.
+@budget(max_heap_allocs: 0)
+pub fn format_bool_cfg(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+/// Parses a boolean string (`true`/`1`/`yes`/`on` vs `false`/`0`/`no`/`off`).
+pub fn parse_bool_cfg(raw: str, fallback: bool) -> bool {
+    let s: str = raw.trim()
+    if s == "true" || s == "1" || s == "yes" || s == "on" || s == "TRUE" { true }
+    else if s == "false" || s == "0" || s == "no" || s == "off" || s == "FALSE" { false }
+    else { fallback }
+}
+
+/// Formats an `i32` as decimal text.
+pub fn format_i32_cfg(v: i32) -> str {
+    let s: str = ""
+    std.text.push_i64(mut s, v.to_i64())
+    s
+}
+
+/// Parses a signed decimal `i32`, returning `.None` on error or overflow.
+pub fn parse_i32_opt(raw: str) -> Option<i32> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 { return .None }
+    let neg: bool = s.starts_with("-")
+    let body: str = if neg { s[1u64..s.len()].clone() } else { s.clone() }
+    if body.len() == 0u64 { return .None }
+    let u: u64 = try {
+        std.num.parse_u64(body)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if neg {
+        if u > 2_147_483_648u64 { return .None }
+        if u == 2_147_483_648u64 { return .Some(-2_147_483_648i32) }
+        .Some(-(u.to_i32()))
+    } else {
+        if u > 2_147_483_647u64 { return .None }
+        .Some(u.to_i32())
+    }
+}
+
+/// Parses a finite `f32`, returning `.None` on error or NaN/Inf.
+pub fn parse_f32_opt(raw: str) -> Option<f32> {
+    let s: str = raw.trim()
+    if s.len() == 0u64 || s.len() > 64u64 { return .None }
+    let v: f64 = try {
+        std.num.parse_f64(s)?
+    } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if !std.f64.is_finite(v) { return .None }
+    let f: f32 = v.to_f32()
+    if !std.f32.is_finite(f) { .None } else { .Some(f) }
+}
+
+/// Formats an `f32` with up to 4 decimal places, trimming trailing zeros (always valid JSON number).
+pub fn format_f32_4dp(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0" }
+    let neg: bool = v < 0.0f32
+    let av: f64 = if neg { (-v).to_f64() } else { v.to_f64() }
+    let scaled: u64 = std.f64.floor(av * 10000.0f64 + 0.5f64).to_u64()
+    let whole: u64 = scaled / 10000u64
+    let frac: u64 = scaled % 10000u64
+    let out: str = ""
+    if neg && scaled > 0u64 { out.push("-") }
+    std.text.push_u64(mut out, whole)
+    if frac == 0u64 {
+        return out
+    }
+    out.push(".")
+    let d0: u64 = frac / 1000u64
+    let d1: u64 = (frac / 100u64) % 10u64
+    let d2: u64 = (frac / 10u64) % 10u64
+    let d3: u64 = frac % 10u64
+    std.text.push_u64(mut out, d0)
+    if d1 != 0u64 || d2 != 0u64 || d3 != 0u64 {
+        std.text.push_u64(mut out, d1)
+        if d2 != 0u64 || d3 != 0u64 {
+            std.text.push_u64(mut out, d2)
+            if d3 != 0u64 {
+                std.text.push_u64(mut out, d3)
+            }
+        }
+    }
+    out
+}
+
+/// Formats an `f32` with 2 fixed decimal places (for debug output).
+pub fn format_f32_2dp(v: f32) -> str {
+    if !std.f32.is_finite(v) { return "0.00" }
+    let neg: bool = v < 0.0f32
+    let av: f64 = if neg { (-v).to_f64() } else { v.to_f64() }
+    let scaled: u64 = std.f64.floor(av * 100.0f64 + 0.5f64).to_u64()
+    let whole: u64 = scaled / 100u64
+    let frac: u64 = scaled % 100u64
+    let out: str = ""
+    if neg && scaled > 0u64 { out.push("-") }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+/// Upstream `ConfigResponders.Percent` (whole-integer percentage, e.g. `"60%"`).
+pub fn format_percent(v: f32) -> str {
+    let pct: i32 = std.f32.floor(sanitize_f32(v, 0.0f32, 1.0f32, 0.0f32) * 100.0f32 + 0.5f32).to_i32()
+    "${pct}%"
+}
+
+/// Upstream `ConfigResponders.PercentOrOff` (`"OFF"` when `0`, else `"20%"`).
+pub fn format_percent_or_off(v: f32) -> str {
+    if !std.f32.is_finite(v) || v <= 0.0001f32 {
+        "OFF"
+    } else {
+        format_percent(v)
+    }
+}
+
+/// Encodes a string list as comma-separated text for `.bcfg` (`weather_ignore_blocks`).
+pub fn encode_csv_list(items: [str]) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < items.len() {
+        let t: str = items[i].trim()
+        if t.len() > 0u64 {
+            if out.len() > 0u64 { out.push(",") }
+            out.push(t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Decodes a comma-separated `.bcfg` identifier list (skipping empty items).
+pub fn decode_csv_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if raw.trim().len() == 0u64 {
+        return out
+    }
+    let parts: Vec<str> = raw.split(",")
+    let i: u64 = 0u64
+    while i < parts.len() && out.len() < MAX_LIST_ENTRIES {
+        let t: str = parts[i].trim()
+        if t.len() > 0u64 {
+            out.push(move t)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Loads `ConfigData` from `config/particlerain.bcfg` via `marrow.Save`.
+/// Resets to defaults when `config_version < CONFIG_VERSION` (matches `ConfigManager.load`).
+pub fn load_config() -> ConfigData needs { marrow.Save } {
+    let def: ConfigData = ConfigData.defaults()
+    let ver_raw: str = marrow.Save.cfg_get(KEY_VERSION, "")
+    if ver_raw.len() == 0u64 {
+        save_config(def)
+        return def
+    }
+    let ver: i32 = parse_i32_opt(ver_raw) ?? 0i32
+    if ver < CONFIG_VERSION.to_i32() {
+        save_config(def)
+        return def
+    }
+    let c: ConfigData = ConfigData.defaults()
+    c.perf.particle_amount = parse_i32_opt(marrow.Save.cfg_get(KEY_PARTICLE_AMOUNT, "1500")) ?? def.perf.particle_amount
+    c.perf.particle_storm_density = parse_f32_opt(marrow.Save.cfg_get(KEY_STORM_DENSITY, "1.5")) ?? def.perf.particle_storm_density
+    c.perf.particle_distance = parse_i32_opt(marrow.Save.cfg_get(KEY_PARTICLE_DIST, "16")) ?? def.perf.particle_distance
+    c.perf.surface_range = parse_i32_opt(marrow.Save.cfg_get(KEY_SURFACE_RANGE, "100")) ?? def.perf.surface_range
+    c.sound.rain_volume = parse_f32_opt(marrow.Save.cfg_get(KEY_RAIN_VOL, "0.2")) ?? def.sound.rain_volume
+    c.sound.snow_volume = parse_f32_opt(marrow.Save.cfg_get(KEY_SNOW_VOL, "0.1")) ?? def.sound.snow_volume
+    c.sound.wind_volume = parse_f32_opt(marrow.Save.cfg_get(KEY_WIND_VOL, "0.1")) ?? def.sound.wind_volume
+    c.wind.strength = parse_f32_opt(marrow.Save.cfg_get(KEY_WIND_STRENGTH, "0.03")) ?? def.wind.strength
+    c.wind.gust_frequency = parse_f32_opt(marrow.Save.cfg_get(KEY_WIND_GUST_FREQ, "0.15")) ?? def.wind.gust_frequency
+    c.wind.modulation_speed = parse_f32_opt(marrow.Save.cfg_get(KEY_WIND_MOD_SPEED, "0.1")) ?? def.wind.modulation_speed
+    c.wind.y_level_adjustment = parse_bool_cfg(marrow.Save.cfg_get(KEY_WIND_Y_ADJ, "true"), true)
+    c.compat.render_default_rain = parse_bool_cfg(marrow.Save.cfg_get(KEY_DEF_RAIN, "false"), false)
+    c.compat.render_default_snow = parse_bool_cfg(marrow.Save.cfg_get(KEY_DEF_SNOW, "false"), false)
+    c.compat.do_default_splashing = parse_bool_cfg(marrow.Save.cfg_get(KEY_DEF_SPLASH, "false"), false)
+    c.compat.water_tint = parse_bool_cfg(marrow.Save.cfg_get(KEY_WATER_TINT, "true"), true)
+    c.compat.tint_mix = parse_f32_opt(marrow.Save.cfg_get(KEY_TINT_MIX, "0.6")) ?? def.compat.tint_mix
+    c.compat.dont_tint_with_shaders = parse_bool_cfg(marrow.Save.cfg_get(KEY_NO_TINT_SHADERS, "true"), true)
+    c.compat.cross_biome_border = parse_bool_cfg(marrow.Save.cfg_get(KEY_CROSS_BIOME, "false"), false)
+    c.compat.use_heightmap_temp = parse_bool_cfg(marrow.Save.cfg_get(KEY_HEIGHTMAP_TEMP, "true"), true)
+    let def_ign: str = encode_csv_list(def.compat.weather_ignore_blocks.entries.view_of())
+    let ign_raw: str = marrow.Save.cfg_get(KEY_IGNORE_BLOCKS, def_ign)
+    let ign_wl: bool = parse_bool_cfg(marrow.Save.cfg_get(KEY_IGNORE_IS_WL, "true"), true)
+    c.compat.weather_ignore_blocks = Whitelist.from_entries(ign_wl, decode_csv_list(ign_raw))
+    c.compat.do_spawn_height_limit = parse_bool_cfg(marrow.Save.cfg_get(KEY_DO_HEIGHT_LIMIT, "false"), false)
+    c.compat.spawn_height_limit = parse_i32_opt(marrow.Save.cfg_get(KEY_HEIGHT_LIMIT, "0")) ?? 0i32
+    c.compat.ripple_res = parse_i32_opt(marrow.Save.cfg_get(KEY_RIPPLE_RES, "16")) ?? 16i32
+    c.compat.ripple_use_pack_res = parse_bool_cfg(marrow.Save.cfg_get(KEY_RIPPLE_PACK_RES, "true"), true)
+    sanitize_config(c)
+}
+
+/// Persists `ConfigData` to `config/particlerain.bcfg` via `marrow.Save`.
+pub fn save_config(c: ConfigData) needs { marrow.Save } {
+    let s: ConfigData = sanitize_config(c)
+    marrow.Save.cfg_set(KEY_VERSION, format_i32_cfg(CONFIG_VERSION.to_i32()))
+    marrow.Save.cfg_set(KEY_PARTICLE_AMOUNT, format_i32_cfg(s.perf.particle_amount))
+    marrow.Save.cfg_set(KEY_STORM_DENSITY, format_f32_4dp(s.perf.particle_storm_density))
+    marrow.Save.cfg_set(KEY_PARTICLE_DIST, format_i32_cfg(s.perf.particle_distance))
+    marrow.Save.cfg_set(KEY_SURFACE_RANGE, format_i32_cfg(s.perf.surface_range))
+    marrow.Save.cfg_set(KEY_RAIN_VOL, format_f32_4dp(s.sound.rain_volume))
+    marrow.Save.cfg_set(KEY_SNOW_VOL, format_f32_4dp(s.sound.snow_volume))
+    marrow.Save.cfg_set(KEY_WIND_VOL, format_f32_4dp(s.sound.wind_volume))
+    marrow.Save.cfg_set(KEY_WIND_STRENGTH, format_f32_4dp(s.wind.strength))
+    marrow.Save.cfg_set(KEY_WIND_GUST_FREQ, format_f32_4dp(s.wind.gust_frequency))
+    marrow.Save.cfg_set(KEY_WIND_MOD_SPEED, format_f32_4dp(s.wind.modulation_speed))
+    marrow.Save.cfg_set(KEY_WIND_Y_ADJ, format_bool_cfg(s.wind.y_level_adjustment))
+    marrow.Save.cfg_set(KEY_DEF_RAIN, format_bool_cfg(s.compat.render_default_rain))
+    marrow.Save.cfg_set(KEY_DEF_SNOW, format_bool_cfg(s.compat.render_default_snow))
+    marrow.Save.cfg_set(KEY_DEF_SPLASH, format_bool_cfg(s.compat.do_default_splashing))
+    marrow.Save.cfg_set(KEY_WATER_TINT, format_bool_cfg(s.compat.water_tint))
+    marrow.Save.cfg_set(KEY_TINT_MIX, format_f32_4dp(s.compat.tint_mix))
+    marrow.Save.cfg_set(KEY_NO_TINT_SHADERS, format_bool_cfg(s.compat.dont_tint_with_shaders))
+    marrow.Save.cfg_set(KEY_CROSS_BIOME, format_bool_cfg(s.compat.cross_biome_border))
+    marrow.Save.cfg_set(KEY_HEIGHTMAP_TEMP, format_bool_cfg(s.compat.use_heightmap_temp))
+    marrow.Save.cfg_set(KEY_IGNORE_BLOCKS, encode_csv_list(s.compat.weather_ignore_blocks.entries.view_of()))
+    marrow.Save.cfg_set(KEY_IGNORE_IS_WL, format_bool_cfg(s.compat.weather_ignore_blocks.is_whitelist))
+    marrow.Save.cfg_set(KEY_DO_HEIGHT_LIMIT, format_bool_cfg(s.compat.do_spawn_height_limit))
+    marrow.Save.cfg_set(KEY_HEIGHT_LIMIT, format_i32_cfg(s.compat.spawn_height_limit))
+    marrow.Save.cfg_set(KEY_RIPPLE_RES, format_i32_cfg(s.compat.ripple_res))
+    marrow.Save.cfg_set(KEY_RIPPLE_PACK_RES, format_bool_cfg(s.compat.ripple_use_pack_res))
+}
+
+/// Merges saved user particle customizations from `config/particlerain.bcfg` into `particles`.
+pub fn load_custom_particles_into(mut particles: Vec<ParticleData>) needs { marrow.Save, marrow.Core } {
+    let raw: str = marrow.Save.cfg_get(KEY_PARTICLES_JSON, "")
+    let trimmed: str = raw.trim()
+    if trimmed.len() == 0u64 || trimmed == "{}" {
+        return
+    }
+    let bytes: Vec<u8> = std.bytes.of_str(trimmed)
+    if !merge_particles_json(bytes.view_of(), mut particles) {
+        marrow.Core.log(marrow.LogLevel.Warn, "Ignoring malformed particles_json in config/particlerain.bcfg")
+    }
+}
+
+/// Saves diff-only custom particle overrides to `config/particlerain.bcfg`.
+pub fn save_custom_particles(particles: [ParticleData], pack_particles: [ParticleData]) -> bool needs { marrow.Save, marrow.Core } {
+    let encoded: str = encode_custom_particles_json(particles, pack_particles)
+    if encoded.len() > MAX_SAVED_PARTICLES_JSON_BYTES {
+        marrow.Core.log(marrow.LogLevel.Warn, "Custom particles_json exceeds 60 KB limit; skipping save")
+        return false
+    }
+    marrow.Save.cfg_set(KEY_PARTICLES_JSON, encoded)
+    true
+}
+
+/// Reads a boolean host-published config flag (such as `ui.mc_pause_screen` or `ui.high_contrast`).
+pub fn read_host_flag(key: str) -> bool needs { marrow.Core } {
+    parse_bool_cfg(marrow.Core.cfg_get_str(key, "0"), false)
+}
+
+/// Looks up `key` in the active Minecraft/mod locale via `marrow.Assets.localize`,
+/// returning `fallback` when absent or invalid UTF-8.
+pub fn localize_or(key: str, fallback: str) -> str needs { marrow.Assets } {
+    let buf: [u8; 512] = [0u8; 512]
+    let kh: u64 = prim.id_hash_full(key)
+    let n: u32 = marrow.Assets.localize(kh, mut buf)
+    if n == 0u32 || n > 512u32 {
+        return fallback.clone()
+    }
+    try {
+        std.text.from_utf8_slice(buf[0u64..n.to_u64()])?
+    } catch {
+        std.Malformed { .. } => fallback.clone(),
+    }
+}

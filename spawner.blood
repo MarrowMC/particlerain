@@ -1,0 +1,532 @@
+namespace particlerain
+
+// Upstream `ParticleSpawner` (`tickSkyFX`, `tickSurfaceFX`, `tickBlockFX`,
+// `onWeatherChange`, `getSkyParticleDensity`) and `ParticleRain.doAdditionalWeatherSounds`
+// (matching vanilla `26.4.1` `ClientLevel.tickWeatherEffects` sampling).
+
+/// Mutable counters matching upstream `ParticleSpawner` static fields and `rainSoundTime`.
+@derive(Copy, Eq)
+pub struct SpawnerState {
+    /// Remaining `AFTER_WEATHER` ticks (`0..6000`).
+    pub after_weather_ticks_left: i32
+    /// Remaining block-FX attempts before entering 90%-skip idle mode.
+    pub spawn_attempts_until_block_fx_idle: i32
+    /// Remaining ticks before surface FX drops to `density = 1`.
+    pub ticks_until_surface_fx_idle: i32
+    /// Remaining ticks before sky FX drops to `density = 4`.
+    pub ticks_until_sky_fx_idle: i32
+    /// Vanilla `ClientLevel.rainSoundTime` accumulator.
+    pub rain_sound_time: i32
+    /// Previous-tick `Level.isRaining()` (`rain > 0.2`) for `WeatherDataMixin` parity.
+    pub was_raining: bool
+    /// `true` once `was_raining` has been seeded in the active world.
+    pub weather_initialized: bool
+    /// Lifetime `particlerain:weather.snow*` sounds played in this session.
+    pub sounds_played_snow: u64
+    /// Lifetime `particlerain:weather.sandstorm*` sounds played in this session.
+    pub sounds_played_sandstorm: u64
+    /// Lifetime `minecraft:weather.rain*` sounds played (when `emit_rain_sound` is enabled).
+    pub sounds_played_rain: u64
+}
+
+/// Returns a zeroed `SpawnerState`.
+@budget(max_heap_allocs: 0)
+pub fn SpawnerState.new() -> SpawnerState {
+    SpawnerState {
+        after_weather_ticks_left: 0i32
+        spawn_attempts_until_block_fx_idle: 0i32
+        ticks_until_surface_fx_idle: 0i32
+        ticks_until_sky_fx_idle: 0i32
+        rain_sound_time: 0i32
+        was_raining: false
+        weather_initialized: false
+        sounds_played_snow: 0u64
+        sounds_played_sandstorm: 0u64
+        sounds_played_rain: 0u64
+    }
+}
+
+/// Upstream `ParticleSpawner.onWeatherChange`: resets to `0` when raining starts,
+/// or picks `rand(6000)` (up to 5 minutes) when rain stops.
+@budget(max_heap_allocs: 0)
+pub fn SpawnerState.on_weather_change(mut sp: SpawnerState, is_raining: bool, mut rng: JavaRandom) {
+    sp.after_weather_ticks_left = if is_raining { 0i32 } else { rng.next_int(AFTER_WEATHER_MAX_TICKS) }
+}
+
+/// Detects `isRaining` transitions (`rain > 0.2`) and updates `after_weather_ticks_left`.
+@budget(max_heap_allocs: 0)
+pub fn SpawnerState.sync_weather(mut sp: SpawnerState, rain: f32, mut rng: JavaRandom) {
+    let raining: bool = rain > RAIN_LEVEL_THRESHOLD
+    if !sp.weather_initialized {
+        sp.was_raining = raining
+        sp.weather_initialized = true
+        return
+    }
+    if raining != sp.was_raining {
+        sp.was_raining = raining
+        sp.on_weather_change(raining, mut rng)
+    }
+}
+
+/// Computes sky particle spawn attempts without decrementing `ticks_until_sky_fx_idle`.
+@budget(max_heap_allocs: 0)
+pub fn peek_sky_particle_density(sp: SpawnerState, perf: PerformanceOptions, thunder: f32, speed: f32) -> i32 {
+    if sp.ticks_until_sky_fx_idle <= 0i32 {
+        return 4i32
+    }
+    let base: i32 = perf.particle_amount / 25i32
+    let storm: i32 = (base.to_f32() * perf.particle_storm_density).to_i32()
+    let t: f32 = math.clamp_f32(thunder, 0.0f32, 1.0f32)
+    let lerped: i32 = base + std.f32.floor(t * (storm - base).to_f32()).to_i32()
+    let spd: f32 = if std.f32.is_finite(speed) && speed > 0.0f32 { speed } else { 0.0f32 }
+    let scaled: f32 = lerped.to_f32() * (1.0f32 + spd * 2.0f32)
+    clamp_i32(scaled.to_i32(), 0i32, 1024i32)
+}
+
+/// Upstream `ParticleSpawner.getSkyParticleDensity` (decrements `ticks_until_sky_fx_idle` when active).
+@budget(max_heap_allocs: 0)
+pub fn next_sky_particle_density(mut sp: SpawnerState, perf: PerformanceOptions, thunder: f32, speed: f32) -> i32 {
+    let d: i32 = peek_sky_particle_density(sp, perf, thunder, speed)
+    if sp.ticks_until_sky_fx_idle > 0i32 {
+        sp.ticks_until_sky_fx_idle -= 1i32
+    }
+    d
+}
+
+/// Pure decision for `ParticleRain.doAdditionalWeatherSounds`.
+/// Returns `.Some((sound_hash, volume, pitch, kind))` where `kind`: `1=snow, 2=sandstorm, 3=rain`.
+@budget(max_heap_allocs: 0)
+pub fn select_weather_sound(
+    kh: KnownHashes,
+    sound_cfg: SoundOptions,
+    precip: Precipitation,
+    is_overworld: bool,
+    base_temp: f32,
+    above: bool,
+    above_height_limit: bool,
+    emit_rain_sound: bool,
+) -> Option<(u64, f32, f32, u8)> {
+    if above_height_limit {
+        return .None
+    }
+    let pitch: f32 = if above { 0.5f32 } else { 1.0f32 }
+    if precip == .Snow && sound_cfg.snow_volume > 0.0f32 {
+        let h: u64 = if above { kh.snd_snow_above } else { kh.snd_snow }
+        return .Some((h, sound_cfg.snow_volume, pitch, 1u8))
+    }
+    if is_overworld && precip == .None && base_temp > 0.25f32 && sound_cfg.wind_volume > 0.0f32 {
+        let h: u64 = if above { kh.snd_sandstorm_above } else { kh.snd_sandstorm }
+        return .Some((h, sound_cfg.wind_volume, pitch, 2u8))
+    }
+    if emit_rain_sound && precip == .Rain && sound_cfg.rain_volume > 0.0f32 {
+        let h: u64 = if above { kh.snd_rain_above } else { kh.snd_rain }
+        return .Some((h, sound_cfg.rain_volume, pitch, 3u8))
+    }
+    .None
+}
+
+priv fn spawn_by_style(
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    def_idx: u16,
+    data: ParticleData,
+    streak_dir: FaceDir,
+    x: f64, y: f64, z: f64,
+    bs: BiomeSample,
+    surface_state: u32,
+    env: TickEnv,
+    mut app: AppearanceCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead } {
+    if data.particle_style == .Registered && !data.is_streak {
+        let (wx, wz): (f32, f32) = get_wind(
+            cfg.wind.strength, cfg.wind.gust_frequency, cfg.wind.modulation_speed,
+            cfg.wind.y_level_adjustment, env.game_time, x, y, z,
+        )
+        let wm: f32 = wind_multiplier(env.is_thundering, data.wind_strength, data.storm_wind_strength)
+        let (vx, vz): (f64, f64) = apply_spawn_wind(0.0f64, 0.0f64, wx, wz, wm)
+        pool.queue_registered(data.registered_particle_hash, x, y, z, vx, 0.0f64, vz)
+        return
+    }
+    let kind: ParticleKind = if data.is_streak {
+        .Streak
+    } else if data.particle_style == .BlockModel {
+        .BlockModel
+    } else {
+        .Custom
+    }
+    if kind == .BlockModel && data.block_hash == 0u64 {
+        return
+    }
+    let n_spr: u64 = data.sprite_slots.len()
+    let pick: u64 = if n_spr > 0u64 { rng.next_int(n_spr.to_i32()).to_u64() } else { 0u64 }
+    let slot: u16 = if n_spr > 0u64 { data.sprite_slots[pick] } else { 0u16 }
+    let is_rain_spr: bool = if pick < data.sprite_is_rain.len() { data.sprite_is_rain[pick] } else { false }
+    let skip_tint: bool = !cfg.compat.water_tint && is_rain_spr
+    let (r, g, b): (f32, f32, f32) = if skip_tint || kind == .BlockModel {
+        (1.0f32, 1.0f32, 1.0f32)
+    } else {
+        let map_rgb: u32 = if data.tint_type == .Map { app.surface_rgb(surface_state) } else { 0u32 }
+        let mvar: f32 = if data.tint_type == .Map { rng.next_float() * 0.2f32 + 0.8f32 } else { 1.0f32 }
+        compute_tint_rgb(
+            data.tint_type, data.custom_tint, bs.water_rgb, map_rgb,
+            cfg.compat.tint_mix, env.rain, env.shaders_active, cfg.compat.dont_tint_with_shaders, mvar,
+        )
+    }
+    let (bl, sl): (u8, u8) = marrow.WorldRead.light_at(env.dim, floor_i32(x), floor_i32(y), floor_i32(z))
+    let _ok: bool = pool.spawn(
+        cfg.perf.particle_amount, def_idx, data, kind, streak_dir,
+        x, y, z, r, g, b, bs.base_temp, bl, sl, slot, cfg.wind, env, mut rng,
+    )
+}
+
+/// Upstream `ParticleSpawner.tickSkyFX`.
+pub fn tick_sky_fx(
+    mut sp: SpawnerState,
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    defs: [ParticleData],
+    env: TickEnv,
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    mut app: AppearanceCache,
+    mut biomes: BiomeCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    let speed: f32 = std.f64.sqrt(env.cam_vx * env.cam_vx + env.cam_vy * env.cam_vy + env.cam_vz * env.cam_vz).to_f32()
+    let density: i32 = next_sky_particle_density(mut sp, cfg.perf, env.thunder, speed)
+    let dist: f64 = cfg.perf.particle_distance.to_f64()
+    let cloud_h: i32 = if cfg.compat.spawn_height_limit == 0i32 { env.cloud_height } else { cfg.compat.spawn_height_limit }
+
+    let i: i32 = 0i32
+    while i < density {
+        i += 1i32
+        if pool.count >= cfg.perf.particle_amount.to_u64() { break }
+        let h: f32 = if speed < 0.8f32 {
+            let a: f32 = rng.next_float()
+            let b: f32 = rng.next_float()
+            let diff: f32 = a * a - b * b
+            let ad: f32 = if diff < 0.0f32 { -diff } else { diff }
+            // Matches upstream `abs(r1^2 - r2^2) * -1 + 1` (center-weighted toward top of sphere).
+            1.0f32 - ad
+        } else {
+            rng.next_float()
+        }
+        let theta: f64 = (TWO_PI_F32 * rng.next_float()).to_f64()
+        let cos_phi: f64 = math.clamp_f32(2.0f32 * h - 1.0f32, -1.0f32, 1.0f32).to_f64()
+        let sin_phi: f64 = std.f64.sqrt(if 1.0f64 - cos_phi * cos_phi > 0.0f64 { 1.0f64 - cos_phi * cos_phi } else { 0.0f64 })
+        let x: f64 = dist * sin_phi * std.f64.cos(theta) + env.cam_x
+        let y: f64 = dist * cos_phi + env.cam_y
+        let z: f64 = dist * sin_phi * std.f64.sin(theta) + env.cam_z
+        let bx: i32 = floor_i32(x)
+        let bz: i32 = floor_i32(z)
+        if !is_block_loaded(env.dim, bx, bz) { continue }
+        if cfg.compat.do_spawn_height_limit && cloud_h != 0i32 && y > cloud_h.to_f64() {
+            y = cloud_h.to_f64()
+        }
+        let by: i32 = floor_i32(y)
+        let (hm_y, _def_y): (i32, i32) = hc.get_pair(mut bc, env.dim, bx, bz, env.min_y, env.max_y, cfg.compat.weather_ignore_blocks)
+        if hm_y >= by { continue }
+        let surf_y: i32 = hm_y - 1i32
+        let surf_sid: u32 = marrow.WorldRead.get_block(env.dim, bx, surf_y, bz)
+        if surf_sid == marrow.BLOCK_UNLOADED { continue }
+        let surf_e: BlockCacheEntry = bc.get(surf_sid, cfg.compat.weather_ignore_blocks)
+        let temp_y: i32 = if cfg.compat.use_heightmap_temp { surf_y } else { by }
+        let bs: BiomeSample = biomes.sample(env.dim, bx, by, bz, temp_y)
+        let chance: f32 = rng.next_float()
+
+        let di: u64 = 0u64
+        while di < defs.len() {
+            if defs[di].enabled
+                && defs[di].spawn_pos == .Sky
+                && defs[di].density > chance
+                && weather_is_current(defs[di].weather, env.rain, env.thunder, sp.after_weather_ticks_left)
+                && precip_mask_has(defs[di].precipitation_mask, bs.precipitation)
+                && defs[di].biome_list.contains_live(bs.biome_hash)
+                && defs[di].block_list.contains_live(surf_e.block_hash)
+            {
+                spawn_by_style(mut pool, cfg, di.to_u16(), defs[di], .Up, x, y, z, bs, surf_sid, env, mut app, mut rng)
+                sp.ticks_until_sky_fx_idle = SKY_SURFACE_FX_IDLE_RESET
+            }
+            di += 1u64
+        }
+    }
+}
+
+/// Upstream `ParticleSpawner.tickSurfaceFX`.
+pub fn tick_surface_fx(
+    mut sp: SpawnerState,
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    defs: [ParticleData],
+    env: TickEnv,
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    mut app: AppearanceCache,
+    mut biomes: BiomeCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    let density: i32 = if sp.ticks_until_surface_fx_idle <= 0i32 {
+        1i32
+    } else {
+        sp.ticks_until_surface_fx_idle -= 1i32
+        cfg.perf.particle_amount / 200i32
+    }
+    let range: f64 = cfg.perf.surface_range.to_f64()
+    let i: i32 = 0i32
+    while i < density {
+        i += 1i32
+        if pool.count >= cfg.perf.particle_amount.to_u64() { break }
+        let x: f64 = rng.triangle(env.cam_x, range)
+        let z: f64 = rng.triangle(env.cam_z, range)
+        let bx: i32 = floor_i32(x)
+        let bz: i32 = floor_i32(z)
+        if !is_block_loaded(env.dim, bx, bz) { continue }
+        let (hm_y, _def_y): (i32, i32) = hc.get_pair(mut bc, env.dim, bx, bz, env.min_y, env.max_y, cfg.compat.weather_ignore_blocks)
+        let surf_y: i32 = hm_y - 1i32
+        if surf_y < env.min_y { continue }
+        let surf_sid: u32 = marrow.WorldRead.get_block(env.dim, bx, surf_y, bz)
+        if surf_sid == marrow.BLOCK_UNLOADED { continue }
+        let surf_e: BlockCacheEntry = bc.get(surf_sid, cfg.compat.weather_ignore_blocks)
+        let bs: BiomeSample = biomes.sample(env.dim, bx, surf_y, bz, surf_y)
+        let chance: f32 = rng.next_float()
+
+        let di: u64 = 0u64
+        while di < defs.len() {
+            if defs[di].enabled
+                && defs[di].spawn_pos == .WorldSurface
+                && defs[di].density > chance
+                && weather_is_current(defs[di].weather, env.rain, env.thunder, sp.after_weather_ticks_left)
+                && precip_mask_has(defs[di].precipitation_mask, bs.precipitation)
+                && defs[di].biome_list.contains_live(bs.biome_hash)
+                && defs[di].block_list.contains_live(surf_e.block_hash)
+            {
+                let sy: f64 = hm_y.to_f64() + rng.next_double() + 0.1f64
+                spawn_by_style(mut pool, cfg, di.to_u16(), defs[di], .Up, x, sy, z, bs, surf_sid, env, mut app, mut rng)
+                sp.ticks_until_surface_fx_idle = SKY_SURFACE_FX_IDLE_RESET
+            }
+            di += 1u64
+        }
+    }
+}
+
+priv fn has_any_active_block_fx(defs: [ParticleData], env: TickEnv, after_ticks: i32) -> bool {
+    let i: u64 = 0u64
+    while i < defs.len() {
+        let sp: SpawnPos = defs[i].spawn_pos
+        if defs[i].enabled
+            && (sp == .BlockTop || sp == .BlockBottom || sp == .BlockSides)
+            && weather_is_current(defs[i].weather, env.rain, env.thunder, after_ticks)
+        {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn tick_block_fx_at(
+    mut sp: SpawnerState,
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    defs: [ParticleData],
+    env: TickEnv,
+    sx: i32, sy: i32, sz: i32,
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    mut app: AppearanceCache,
+    mut biomes: BiomeCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    if sy < env.min_y || sy > env.max_y + 1i32 { return }
+    if sp.spawn_attempts_until_block_fx_idle <= 0i32 && rng.next_float() < 0.9f32 {
+        return
+    }
+    if sp.spawn_attempts_until_block_fx_idle > 0i32 {
+        sp.spawn_attempts_until_block_fx_idle -= 1i32
+    }
+    let src_sid: u32 = marrow.WorldRead.get_block(env.dim, sx, sy, sz)
+    if src_sid == marrow.BLOCK_UNLOADED { return }
+    let src_e: BlockCacheEntry = bc.get(src_sid, cfg.compat.weather_ignore_blocks)
+    let src_ignored: bool = (src_e.flags & BC_IGNORED) != 0u16
+    if src_e.box_count > 0u32 && !src_ignored { return }
+    if src_ignored { return }
+
+    let have_biome: bool = false
+    let bs: BiomeSample = BiomeSample { biome_id: 0u32, biome_hash: 0u64, precipitation: .Rain, base_temp: 0.8f32, water_rgb: DEFAULT_WATER_RGB }
+
+    let di: u64 = 0u64
+    while di < defs.len() {
+        let spos: SpawnPos = defs[di].spawn_pos
+        let dir_opt: Option<FaceDir> = match spos {
+            .BlockSides => .Some(face_horizontal(rng.next_int(4i32))),
+            .BlockBottom => .Some(.Down),
+            .BlockTop => .Some(.Up),
+            _ => .None,
+        }
+        if dir_opt is .Some(dir) {
+            if defs[di].enabled && weather_is_current(defs[di].weather, env.rain, env.thunder, sp.after_weather_ticks_left) {
+                let (ox, oy, oz): (i32, i32, i32) = face_step(face_opposite(dir))
+                let px: i32 = sx + ox
+                let py: i32 = sy + oy
+                let pz: i32 = sz + oz
+                let psid: u32 = marrow.WorldRead.get_block(env.dim, px, py, pz)
+                if psid != 0u32 && psid != marrow.BLOCK_UNLOADED {
+                    let pe: BlockCacheEntry = bc.get(psid, cfg.compat.weather_ignore_blocks)
+                    let has_fl: bool = (pe.flags & BC_HAS_FLUID) != 0u16
+                    if pe.box_count > 0u32 || has_fl {
+                        if !have_biome {
+                            bs = biomes.sample(env.dim, sx, sy, sz, sy)
+                            have_biome = true
+                        }
+                        if precip_mask_has(defs[di].precipitation_mask, bs.precipitation)
+                            && defs[di].density > rng.next_float()
+                            && defs[di].biome_list.contains_live(bs.biome_hash)
+                            && (defs[di].block_list.contains_live(pe.block_hash) || defs[di].block_list.contains_live(src_e.block_hash))
+                        {
+                            let sky_ok: bool = if defs[di].needs_sky_access {
+                                let (hm_y, _): (i32, i32) = hc.get_pair(mut bc, env.dim, sx, sz, env.min_y, env.max_y, cfg.compat.weather_ignore_blocks)
+                                sy >= hm_y
+                            } else {
+                                true
+                            }
+                            if sky_ok {
+                                let p1: f32 = rng.next_float()
+                                let p2: f32 = rng.next_float()
+                                let fh: f32 = if dir == .Up && has_fl {
+                                    // If source block above is also fluid, FluidState.getHeight is 1.0.
+                                    if (src_e.flags & BC_HAS_FLUID) != 0u16 { 1.0f32 } else { pe.fluid_height }
+                                } else {
+                                    0.0f32
+                                }
+                                if sample_entry_face_local(pe, fh, dir, p1, p2) is .Some((lx, ly, lz)) {
+                                    let wx: f64 = px.to_f64() + lx.to_f64()
+                                    let wy: f64 = py.to_f64() + ly.to_f64()
+                                    let wz: f64 = pz.to_f64() + lz.to_f64()
+                                    spawn_by_style(mut pool, cfg, di.to_u16(), defs[di], dir, wx, wy, wz, bs, psid, env, mut app, mut rng)
+                                    sp.spawn_attempts_until_block_fx_idle = BLOCK_FX_IDLE_RESET
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        di += 1u64
+    }
+}
+
+/// Samples `667` positions at radius `16` and `667` at radius `32` around the player
+/// (exact vanilla `ClientLevel.animateTick` distribution) for `BLOCK_TOP`/`BLOCK_BOTTOM`/`BLOCK_SIDES`.
+pub fn tick_block_fx_all(
+    mut sp: SpawnerState,
+    mut pool: ParticlePool,
+    cfg: ConfigData,
+    defs: [ParticleData],
+    env: TickEnv,
+    player_bx: i32, player_by: i32, player_bz: i32,
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    mut app: AppearanceCache,
+    mut biomes: BiomeCache,
+    mut rng: JavaRandom,
+) needs { marrow.WorldRead, marrow.Data } {
+    if !has_any_active_block_fx(defs, env, sp.after_weather_ticks_left) {
+        return
+    }
+    let i: u32 = 0u32
+    while i < ANIMATE_TICK_SAMPLES {
+        let x1: i32 = player_bx + rng.next_int(16i32) - rng.next_int(16i32)
+        let y1: i32 = player_by + rng.next_int(16i32) - rng.next_int(16i32)
+        let z1: i32 = player_bz + rng.next_int(16i32) - rng.next_int(16i32)
+        tick_block_fx_at(mut sp, mut pool, cfg, defs, env, x1, y1, z1, mut hc, mut bc, mut app, mut biomes, mut rng)
+
+        let x2: i32 = player_bx + rng.next_int(32i32) - rng.next_int(32i32)
+        let y2: i32 = player_by + rng.next_int(32i32) - rng.next_int(32i32)
+        let z2: i32 = player_bz + rng.next_int(32i32) - rng.next_int(32i32)
+        tick_block_fx_at(mut sp, mut pool, cfg, defs, env, x2, y2, z2, mut hc, mut bc, mut app, mut biomes, mut rng)
+        i += 1u32
+    }
+}
+
+/// Runs vanilla `26.4.1` `ClientLevel.tickWeatherEffects` sound-position sampling and
+/// plays `particlerain:weather.snow*` / `weather.sandstorm*` (and `minecraft:weather.rain*`
+/// only when `emit_rain_sound` is `true`, gated on `GAP-PR-01` vanilla rain-sound suppression).
+@overflow(wrap)
+pub fn tick_weather_sounds(
+    mut sp: SpawnerState,
+    cfg: ConfigData,
+    kh: KnownHashes,
+    env: TickEnv,
+    emit_rain_sound: bool,
+    mut hc: HeightCache,
+    mut bc: BlockStateCache,
+    mut biomes: BiomeCache,
+) needs { marrow.WorldRead, marrow.Data, marrow.Ui } {
+    if env.rain <= 0.0f32 {
+        return
+    }
+    let rad: i32 = clamp_i32(env.weather_radius, 3i32, 10i32)
+    let span: i32 = 2i32 * rad + 1i32
+    let area: i32 = span * span
+    let count: i32 = (0.225f32 * area.to_f32() * env.rain * env.rain).to_i32()
+    if count <= 0i32 {
+        return
+    }
+    let seed: u64 = (env.game_time.to_u64()) * WEATHER_TICK_SEED_MULT
+    let rng: JavaRandom = JavaRandom.from_seed(seed)
+    let cam_bx: i32 = floor_i32(env.cam_x)
+    let cam_by: i32 = floor_i32(env.cam_y)
+    let cam_bz: i32 = floor_i32(env.cam_z)
+
+    let found: bool = false
+    let rx: i32 = 0i32
+    let ry: i32 = 0i32
+    let rz: i32 = 0i32
+    let i: i32 = 0i32
+    while i < count {
+        let dx: i32 = rng.next_int(span) - rad
+        let dz: i32 = rng.next_int(span) - rad
+        let sx: i32 = cam_bx + dx
+        let sz: i32 = cam_bz + dz
+        if is_block_loaded(env.dim, sx, sz) {
+            let (hy, _): (i32, i32) = hc.get_pair(mut bc, env.dim, sx, sz, env.min_y, env.max_y, cfg.compat.weather_ignore_blocks)
+            if hy > env.min_y && hy <= cam_by + 10i32 && hy >= cam_by - 10i32 {
+                rx = sx
+                ry = hy
+                rz = sz
+                found = true
+                // Matches upstream MINIMAL early-break when `doDefaultSplashing == false`.
+                if !cfg.compat.do_default_splashing {
+                    break
+                }
+            }
+        }
+        i += 1i32
+    }
+    if !found {
+        return
+    }
+    let prev_t: i32 = sp.rain_sound_time
+    sp.rain_sound_time = prev_t + 1i32
+    if rng.next_int(3i32) >= prev_t {
+        return
+    }
+    sp.rain_sound_time = 0i32
+
+    let cloud_h: i32 = if cfg.compat.spawn_height_limit == 0i32 { env.cloud_height } else { cfg.compat.spawn_height_limit }
+    let above_limit: bool = cfg.compat.do_spawn_height_limit && cloud_h != 0i32 && ry > cloud_h
+    let (cam_hy, _): (i32, i32) = hc.get_pair(mut bc, env.dim, cam_bx, cam_bz, env.min_y, env.max_y, cfg.compat.weather_ignore_blocks)
+    let above: bool = ry > cam_by + 1i32 && cam_hy > cam_by
+    let bs: BiomeSample = biomes.sample(env.dim, rx, ry, rz, ry)
+    let is_ow: bool = biome_is_overworld(kh, bs.biome_hash)
+
+    if select_weather_sound(kh, cfg.sound, bs.precipitation, is_ow, bs.base_temp, above, above_limit, emit_rain_sound) is .Some((sh, vol, pitch, kind)) {
+        let pos: marrow.Vec3d = marrow.Vec3d { x: rx.to_f64() + 0.5f64, y: ry.to_f64() + 0.5f64, z: rz.to_f64() + 0.5f64 }
+        if marrow.Ui.play_client_sound(sh, marrow.SOUND_SOURCE_WEATHER, vol, pitch, false, pos) {
+            if kind == 1u8 { sp.sounds_played_snow += 1u64 }
+            else if kind == 2u8 { sp.sounds_played_sandstorm += 1u64 }
+            else if kind == 3u8 { sp.sounds_played_rain += 1u64 }
+        }
+    }
+}

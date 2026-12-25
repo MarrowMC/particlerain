@@ -1,0 +1,1595 @@
+namespace particlerain
+
+// Native Minecraft-styled configuration screen covering 100% of upstream
+// `MainConfigScreen`, `ConfigScreen`, `ParticleEditScreen`, `Whitelist` editor,
+// and `spriteLocations` editor using `kit_vanilla` SDK widgets:
+//   - 0 px corners, tactile 9-slice beveled panel, physically fused top stone tabs
+//   - Single recessed inset well with flat rows and chunky pixel scrollbar
+//   - Per-row `R` reset, localized labels & multi-line hover tooltips
+//   - Two-step `Escape` (blur text input -> pop sub-view -> close)
+//   - Live block/biome ID + `#tag` suggestions in the `Whitelist` editor
+
+/// Local `MarrowScreen` identifier for the Particle Rain config screen (`"PR"`).
+pub const CONFIG_SCREEN_ID: u16 = 0x5052u16
+/// Ticks to wait after `/particlerain` if a transient screen has not closed yet.
+pub const CONFIG_OPEN_MAX_WAIT_TICKS: u8 = 10u8
+
+/// Top-level tab: `Particles`.
+pub const TAB_PARTICLES: u32 = 0u32
+/// Top-level tab: `Performance`.
+pub const TAB_PERF: u32 = 1u32
+/// Top-level tab: `Sound`.
+pub const TAB_SOUND: u32 = 2u32
+/// Top-level tab: `Wind`.
+pub const TAB_WIND: u32 = 3u32
+/// Top-level tab: `Compat`.
+pub const TAB_COMPAT: u32 = 4u32
+
+priv const CFG_BACKDROP_RGBA: u32 = 0x0000_0088u32
+priv const CFG_ROW_ALT_RGBA: u32 = 0xFFFF_FF08u32
+priv const CFG_ROW_HOVER_RGBA: u32 = 0xFFFF_FF16u32
+priv const CFG_SECTION_LINE_RGBA: u32 = 0xFFFF_FF24u32
+priv const CFG_INVALID_RGBA: u32 = 0xD941_41FFu32
+priv const CFG_OUTLINE_RGBA: u32 = 0x0606_06FFu32
+priv const CFG_SECTION_INK: u32 = 0xF2CF_76FFu32
+priv const CFG_MUTED_INK: u32 = 0xB5B5_B0FFu32
+priv const CFG_WARN_INK: u32 = 0xF2CF_76FFu32
+
+priv const CFG_PANEL_MAX_W: f32 = 440.0f32
+priv const CFG_PANEL_MAX_H: f32 = 296.0f32
+priv const CFG_TAB_H: f32 = 18.0f32
+priv const CFG_PAD: f32 = 8.0f32
+priv const CFG_HEADER_H: f32 = 20.0f32
+priv const CFG_FOOTER_H: f32 = 28.0f32
+priv const CFG_ROW_H: f32 = 20.0f32
+priv const CFG_LIST_ROW_H: f32 = 18.0f32
+priv const CFG_SECTION_H: f32 = 16.0f32
+priv const CFG_CTRL_H: f32 = 16.0f32
+priv const CFG_SLIDER_W: f32 = 116.0f32
+priv const CFG_CYCLE_W: f32 = 128.0f32
+priv const CFG_INPUT_W: f32 = 96.0f32
+priv const CFG_WIDE_INPUT_W: f32 = 148.0f32
+priv const CFG_RESET_W: f32 = 16.0f32
+priv const CFG_SCROLLBAR_W: f32 = 8.0f32
+priv const MAX_SUGGESTIONS: u64 = 5u64
+
+/// Active sub-view inside the config panel.
+@derive(Copy, Eq)
+pub enum ConfigView {
+    /// Top-level 5-tab view (`Particles`, `Perf`, `Sound`, `Wind`, `Compat`).
+    Main
+    /// `ParticleEditScreen` for `edit_particle`.
+    ParticleEdit
+    /// `Whitelist` editor for `compat.weather_ignore_blocks`.
+    IgnoreBlocks
+    /// `Whitelist` editor for `edit_particle.biome_list`.
+    ParticleBiomes
+    /// `Whitelist` editor for `edit_particle.block_list`.
+    ParticleBlocks
+    /// String-list editor for `edit_particle.sprite_locations`.
+    ParticleSprites
+}
+
+/// Action returned by `render_config_screen` to `on_hud_2d`.
+@derive(Copy, Eq)
+pub enum ConfigScreenAction {
+    /// Stay open.
+    None
+    /// Persist draft `ConfigData` and `particles` and close.
+    SaveAndClose
+    /// Discard draft and close.
+    CancelAndClose
+}
+
+/// Editable text buffers for numeric/color/string inputs so users can type `-`, `.`, etc.
+pub struct EditTextBufs {
+    /// `perf.particle_amount`.
+    pub perf_amount: str
+    /// `perf.particle_storm_density`.
+    pub perf_storm: str
+    /// `perf.particle_distance`.
+    pub perf_dist: str
+    /// `perf.surface_range`.
+    pub perf_surface: str
+    /// `wind.strength`.
+    pub wind_strength: str
+    /// `wind.gust_frequency`.
+    pub wind_gust: str
+    /// `wind.modulation_speed`.
+    pub wind_mod: str
+    /// `compat.spawn_height_limit`.
+    pub compat_height: str
+    /// `compat.ripple_res`.
+    pub compat_ripple: str
+    /// `edit_particle.wind_strength`.
+    pub p_wind: str
+    /// `edit_particle.storm_wind_strength`.
+    pub p_storm_wind: str
+    /// `edit_particle.gravity`.
+    pub p_gravity: str
+    /// `edit_particle.rotation_amount`.
+    pub p_rot: str
+    /// `edit_particle.bounciness`.
+    pub p_bounce: str
+    /// `edit_particle.lifetime`.
+    pub p_life: str
+    /// `edit_particle.size`.
+    pub p_size: str
+    /// `edit_particle.custom_tint` (`#RRGGBB`).
+    pub p_tint: str
+}
+
+/// Builds `EditTextBufs` seeded from `cfg` and `p`.
+pub fn EditTextBufs.from_config(cfg: ConfigData, p: ParticleData) -> EditTextBufs {
+    EditTextBufs {
+        perf_amount: format_i32_cfg(cfg.perf.particle_amount)
+        perf_storm: format_f32_4dp(cfg.perf.particle_storm_density)
+        perf_dist: format_i32_cfg(cfg.perf.particle_distance)
+        perf_surface: format_i32_cfg(cfg.perf.surface_range)
+        wind_strength: format_f32_4dp(cfg.wind.strength)
+        wind_gust: format_f32_4dp(cfg.wind.gust_frequency)
+        wind_mod: format_f32_4dp(cfg.wind.modulation_speed)
+        compat_height: format_i32_cfg(cfg.compat.spawn_height_limit)
+        compat_ripple: format_i32_cfg(cfg.compat.ripple_res)
+        p_wind: format_f32_4dp(p.wind_strength)
+        p_storm_wind: format_f32_4dp(p.storm_wind_strength)
+        p_gravity: format_f32_4dp(p.gravity)
+        p_rot: format_f32_4dp(p.rotation_amount)
+        p_bounce: format_f32_4dp(p.bounciness)
+        p_life: format_i32_cfg(p.lifetime)
+        p_size: format_f32_4dp(p.size)
+        p_tint: format_color_hex(p.custom_tint)
+    }
+}
+
+/// Syncs the `p_*` buffers from `p`.
+pub fn EditTextBufs.sync_particle(mut b: EditTextBufs, p: ParticleData) {
+    b.p_wind = format_f32_4dp(p.wind_strength)
+    b.p_storm_wind = format_f32_4dp(p.storm_wind_strength)
+    b.p_gravity = format_f32_4dp(p.gravity)
+    b.p_rot = format_f32_4dp(p.rotation_amount)
+    b.p_bounce = format_f32_4dp(p.bounciness)
+    b.p_life = format_i32_cfg(p.lifetime)
+    b.p_size = format_f32_4dp(p.size)
+    b.p_tint = format_color_hex(p.custom_tint)
+}
+
+/// Syncs the `perf_*` / `wind_*` / `compat_*` buffers from `cfg`.
+pub fn EditTextBufs.sync_config(mut b: EditTextBufs, cfg: ConfigData) {
+    b.perf_amount = format_i32_cfg(cfg.perf.particle_amount)
+    b.perf_storm = format_f32_4dp(cfg.perf.particle_storm_density)
+    b.perf_dist = format_i32_cfg(cfg.perf.particle_distance)
+    b.perf_surface = format_i32_cfg(cfg.perf.surface_range)
+    b.wind_strength = format_f32_4dp(cfg.wind.strength)
+    b.wind_gust = format_f32_4dp(cfg.wind.gust_frequency)
+    b.wind_mod = format_f32_4dp(cfg.wind.modulation_speed)
+    b.compat_height = format_i32_cfg(cfg.compat.spawn_height_limit)
+    b.compat_ripple = format_i32_cfg(cfg.compat.ripple_res)
+}
+
+/// Session-only state for the in-game config screen (never persisted).
+pub struct ConfigScreenState {
+    /// `true` while open.
+    pub open: bool
+    /// `true` when opened over a menu (e.g. `TitleScreen` / `PauseScreen` via Mod Menu).
+    pub opened_over_menu: bool
+    /// `true` while waiting to open `MarrowScreen` after `/particlerain`.
+    pub pending_open: bool
+    /// Remaining ticks before discarding `pending_open`.
+    pub pending_ticks: u8
+    /// `true` once the host reflected `MarrowScreen` as open.
+    pub host_seen_open: bool
+    /// Grace ticks waiting for `gui_screen_open()`.
+    pub open_grace_ticks: u8
+    /// Active top-level tab (`TAB_*`).
+    pub active_tab: u32
+    /// Active view (`Main`, `ParticleEdit`, `IgnoreBlocks`, etc.).
+    pub view: ConfigView
+    /// Editable draft `ConfigData`.
+    pub draft: ConfigData
+    /// Editable draft particle list.
+    pub draft_particles: Vec<ParticleData>
+    /// Snapshot of unmodified `pack_particles` (for reset and default-check).
+    pub pack_particles: Vec<ParticleData>
+    /// Currently edited particle inside `ParticleEdit`.
+    pub edit_particle: ParticleData
+    /// Default template for `edit_particle` (used by `Reset`).
+    pub edit_default: ParticleData
+    /// Original ID before editing (empty when adding a brand-new particle).
+    pub edit_orig_id: str
+    /// `true` when `edit_particle` is a pack-provided default (ID locked).
+    pub edit_is_default: bool
+    /// `true` when any sprite list was modified (triggers atlas rebuild on save).
+    pub sprites_modified: bool
+    /// Text-input scratch buffers.
+    pub bufs: EditTextBufs
+    /// Add-entry text box for `Whitelist` and `spriteLocations` editors.
+    pub add_text: str
+    /// Cached block ID + `#tag` suggestions (loaded lazily when in-world).
+    pub block_suggestions: Vec<str>
+    /// Cached biome ID + `#tag` suggestions (loaded lazily when in-world).
+    pub biome_suggestions: Vec<str>
+    /// `true` once `block_suggestions` was loaded for this screen open.
+    pub block_sug_loaded: bool
+    /// `true` once `biome_suggestions` was loaded for this screen open.
+    pub biome_sug_loaded: bool
+    /// Vertical scroll offset inside the recessed list well.
+    pub scroll_y: f32
+    /// `true` when any text input held focus on the last frame.
+    pub any_input_focused: bool
+    /// `true` when `Escape` was consumed on this key press.
+    pub escape_consumed: bool
+}
+
+/// Allocates a closed `ConfigScreenState`.
+pub fn ConfigScreenState.new() -> ConfigScreenState {
+    let cfg: ConfigData = ConfigData.defaults()
+    let pd: ParticleData = ParticleData.defaults()
+    let bufs: EditTextBufs = EditTextBufs.from_config(cfg, pd)
+    ConfigScreenState {
+        open: false
+        opened_over_menu: false
+        pending_open: false
+        pending_ticks: 0u8
+        host_seen_open: false
+        open_grace_ticks: 0u8
+        active_tab: TAB_PARTICLES
+        view: .Main
+        draft: move cfg
+        draft_particles: Vec.new<ParticleData>()
+        pack_particles: Vec.new<ParticleData>()
+        edit_particle: move pd
+        edit_default: ParticleData.defaults()
+        edit_orig_id: ""
+        edit_is_default: true
+        sprites_modified: false
+        bufs: move bufs
+        add_text: ""
+        block_suggestions: Vec.new<str>()
+        biome_suggestions: Vec.new<str>()
+        block_sug_loaded: false
+        biome_sug_loaded: false
+        scroll_y: 0.0f32
+        any_input_focused: false
+        escape_consumed: false
+    }
+}
+
+/// Opens the config screen with fresh draft clones of `cfg`, `particles`, and `pack`.
+pub fn ConfigScreenState.begin_open(
+    mut s: ConfigScreenState,
+    cfg: ConfigData,
+    particles: [ParticleData],
+    pack: [ParticleData],
+    over_menu: bool,
+) {
+    s.open = true
+    s.opened_over_menu = over_menu
+    s.pending_open = false
+    s.pending_ticks = 0u8
+    s.host_seen_open = false
+    s.open_grace_ticks = 12u8
+    s.active_tab = TAB_PARTICLES
+    s.view = .Main
+    s.draft = clone_config(cfg)
+    s.draft_particles = clone_particle_list(particles)
+    s.pack_particles = clone_particle_list(pack)
+    s.edit_particle = ParticleData.defaults()
+    s.edit_default = ParticleData.defaults()
+    s.edit_orig_id = ""
+    s.edit_is_default = true
+    s.sprites_modified = false
+    s.bufs.sync_config(s.draft)
+    s.add_text = ""
+    s.block_suggestions.clear()
+    s.biome_suggestions.clear()
+    s.block_sug_loaded = false
+    s.biome_sug_loaded = false
+    s.scroll_y = 0.0f32
+    s.any_input_focused = false
+    s.escape_consumed = false
+}
+
+/// Resets and closes the config screen state.
+pub fn ConfigScreenState.reset(mut s: ConfigScreenState) {
+    s.open = false
+    s.opened_over_menu = false
+    s.pending_open = false
+    s.pending_ticks = 0u8
+    s.host_seen_open = false
+    s.open_grace_ticks = 0u8
+    s.view = .Main
+    s.add_text = ""
+    s.block_suggestions.clear()
+    s.biome_suggestions.clear()
+    s.block_sug_loaded = false
+    s.biome_sug_loaded = false
+    s.scroll_y = 0.0f32
+    s.any_input_focused = false
+    s.escape_consumed = false
+}
+
+/// Commits `edit_particle` back into `draft_particles` (matches `ParticleEditScreen.removed`).
+pub fn ConfigScreenState.commit_edit_particle(mut s: ConfigScreenState) {
+    let p: ParticleData = clone_particle_data(s.edit_particle)
+    let clean_id: str = p.id.trim()
+    if clean_id.len() == 0u64 {
+        p.id = if s.edit_orig_id.len() > 0u64 { s.edit_orig_id.clone() } else { "new_particle" }
+    } else {
+        p.id = move clean_id
+    }
+    p.update_transient()
+    if s.edit_is_default {
+        if find_particle_idx(s.draft_particles.view_of(), s.edit_orig_id) is .Some(idx) {
+            s.draft_particles[idx] = move p
+        }
+        return
+    }
+    // User-added particle: remove old ID if renamed, then insert/replace.
+    if s.edit_orig_id.len() > 0u64 && s.edit_orig_id != p.id {
+        if find_particle_idx(s.draft_particles.view_of(), s.edit_orig_id) is .Some(old_i) {
+            remove_particle_at(mut s.draft_particles, old_i)
+        }
+    }
+    // Avoid overwriting a pack default when creating/renaming a custom particle.
+    if find_particle_idx(s.pack_particles.view_of(), p.id).is_some() {
+        p.id = "${p.id}_custom"
+    }
+    if find_particle_idx(s.draft_particles.view_of(), p.id) is .Some(idx) {
+        s.draft_particles[idx] = move p
+    } else if s.draft_particles.len() < MAX_PARTICLE_DEFS {
+        s.draft_particles.push(move p)
+    }
+}
+
+priv fn remove_particle_at(mut list: Vec<ParticleData>, idx: u64) {
+    let kept: Vec<ParticleData> = Vec.with_capacity<ParticleData>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i != idx {
+            kept.push(clone_particle_data(list[i]))
+        }
+        i += 1u64
+    }
+    list = move kept
+}
+
+priv fn remove_str_at(mut list: Vec<str>, idx: u64) {
+    let kept: Vec<str> = Vec.with_capacity<str>(list.len())
+    let i: u64 = 0u64
+    while i < list.len() {
+        if i != idx {
+            kept.push(list[i].clone())
+        }
+        i += 1u64
+    }
+    list = move kept
+}
+
+priv fn has_str(list: [str], needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == needle { return true }
+        i += 1u64
+    }
+    false
+}
+
+priv fn switch_view(mut s: ConfigScreenState, next: ConfigView) needs { marrow.Ui } {
+    s.view = next
+    s.scroll_y = 0.0f32
+    s.add_text = ""
+    s.any_input_focused = false
+    marrow.Ui.set_scroll_offset("pr.cfg.scroll", 0.0f32)
+    marrow.Ui.set_focus(0u64)
+}
+
+/// Handles `Escape` with two-step blur -> pop sub-view -> close. Returns `true` if screen should close.
+pub fn ConfigScreenState.handle_escape(mut s: ConfigScreenState) -> bool needs { marrow.Ui } {
+    s.escape_consumed = true
+    if s.any_input_focused {
+        s.any_input_focused = false
+        marrow.Ui.set_focus(0u64)
+        return false
+    }
+    match s.view {
+        .IgnoreBlocks => { switch_view(mut s, .Main); false },
+        .ParticleBiomes => { switch_view(mut s, .ParticleEdit); false },
+        .ParticleBlocks => { switch_view(mut s, .ParticleEdit); false },
+        .ParticleSprites => { switch_view(mut s, .ParticleEdit); false },
+        .ParticleEdit => {
+            s.commit_edit_particle()
+            switch_view(mut s, .Main)
+            false
+        },
+        .Main => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Drawing helpers (integer-snapped, 0 px radius, Minecraft pixel grammar)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn snap_i(v: f32) -> f32 {
+    std.f32.floor(v + 0.5f32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn point_in_rect(mx: f32, my: f32, r: marrow.Rect) -> bool {
+    mx >= r.x && mx < r.x + r.w && my >= r.y && my < r.y + r.h
+}
+
+@budget(max_heap_allocs: 0)
+priv fn row_visible(y: f32, h: f32, clip: marrow.Rect) -> bool {
+    y + h > clip.y && y < clip.y + clip.h
+}
+
+priv fn draw_solid_rect(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    marrow.Ui.surface(
+        r,
+        marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT
+            rgba0: rgba
+            rgba1: 0u32
+            radius_px: 0u8
+            border_half_px: 0u8
+            uv: (0u16, 0u16, 0u16, 0u16)
+            aux: (0u8, 0u8, 0u8, 0u8)
+            flags: 0u8
+        },
+    )
+}
+
+priv fn draw_outline_1px(r: marrow.Rect, rgba: u32) needs { marrow.Ui } {
+    draw_solid_rect(marrow.rect(r.x, r.y, r.w, 1.0f32), rgba)
+    draw_solid_rect(marrow.rect(r.x, r.y + r.h - 1.0f32, r.w, 1.0f32), rgba)
+    draw_solid_rect(marrow.rect(r.x, r.y, 1.0f32, r.h), rgba)
+    draw_solid_rect(marrow.rect(r.x + r.w - 1.0f32, r.y, 1.0f32, r.h), rgba)
+}
+
+priv fn draw_clipped_label(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    text: str,
+    x: f32, y: f32, w: f32, h: f32,
+) needs { marrow.Ui } {
+    if w <= 4.0f32 { return }
+    marrow.Ui.push_clip(marrow.rect(x, y, w, h))
+    kit_vanilla.mc_label_sdk(th, id, text, snap_i(x), snap_i(y + (h - 8.0f32) * 0.5f32))
+    marrow.Ui.pop_clip()
+}
+
+priv fn draw_section_header(id: str, title: str, x: f32, y: f32, w: f32, clip: marrow.Rect) needs { marrow.Ui } {
+    if !row_visible(y, CFG_SECTION_H, clip) { return }
+    kit_vanilla.mc_label_styled_sdk(id, title, snap_i(x + 4.0f32), snap_i(y + 4.0f32), 1.0f32, CFG_SECTION_INK, true)
+    draw_solid_rect(marrow.rect(x + 2.0f32, snap_i(y + CFG_SECTION_H - 2.0f32), w - 4.0f32, 1.0f32), CFG_SECTION_LINE_RGBA)
+}
+
+priv fn draw_row_bg(row_r: marrow.Rect, hov: bool, alt: bool) needs { marrow.Ui } {
+    if hov {
+        draw_solid_rect(row_r, CFG_ROW_HOVER_RGBA)
+    } else if alt {
+        draw_solid_rect(row_r, CFG_ROW_ALT_RGBA)
+    }
+}
+
+priv fn render_bool_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val: bool,
+    def_val: bool,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (val, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let bw: f32 = 52.0f32
+    let btn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - bw), cy, bw, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, btn_r.x - row_r.x - 8.0f32, row_r.h)
+    let next: bool = val
+    let txt: str = if val { "ON" } else { "OFF" }
+    if kit_vanilla.mc_button_sdk(th, "${id}.btn", txt, true, btn_r) {
+        next = !val
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_val, rst_r) {
+        next = def_val
+    }
+    (next, hov && mx < btn_r.x)
+}
+
+priv fn render_slider_f32_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    val_text: str,
+    val: f32,
+    def_val: f32,
+    lo: f32, hi: f32, step: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (f32, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (val, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let sw: f32 = if row_r.w > 280.0f32 { CFG_SLIDER_W } else { snap_i(row_r.w * 0.36f32) }
+    let sl_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - sw), cy, sw, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, sl_r.x - row_r.x - 8.0f32, row_r.h)
+    let next: f32 = math.clamp_f32(kit_vanilla.mc_slider_sdk(th, "${id}.sl", val_text, val, lo, hi, step, sl_r), lo, hi)
+    let diff: f32 = if next > def_val { next - def_val } else { def_val - next }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", diff > 0.0005f32, rst_r) {
+        next = def_val
+    }
+    (next, hov && mx < sl_r.x)
+}
+
+priv fn render_int_input_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    hint: str,
+    mut text: str,
+    val: i32,
+    def_val: i32,
+    lo: i32, hi: i32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (i32, bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (val, false, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let in_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - CFG_INPUT_W), cy, CFG_INPUT_W, CFG_CTRL_H)
+    let full_lbl: str = if hint.len() > 0u64 { "${label} (${hint})" } else { label.clone() }
+    draw_clipped_label(th, "${id}.lbl", full_lbl, row_r.x + 4.0f32, row_r.y, in_r.x - row_r.x - 8.0f32, row_r.h)
+    let res: marrow.InputResult = marrow.Ui.text_edit("${id}.in", text, "", 16u32, in_r, 0u8)
+    let next: i32 = val
+    if res.changed {
+        text = res.value.clone()
+        if parse_i32_opt(text) is .Some(pv) {
+            next = clamp_i32(pv, lo, hi)
+        }
+    }
+    let valid: bool = match parse_i32_opt(text) {
+        .Some(pv) => pv >= lo && pv <= hi,
+        .None => false,
+    }
+    if !valid { draw_outline_1px(in_r, CFG_INVALID_RGBA) }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_val || !valid, rst_r) {
+        next = def_val
+        text = format_i32_cfg(def_val)
+    }
+    (next, res.focused, hov && mx < in_r.x)
+}
+
+priv fn render_f32_input_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    mut text: str,
+    val: f32,
+    def_val: f32,
+    lo: f32, hi: f32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (f32, bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (val, false, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let in_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - CFG_INPUT_W), cy, CFG_INPUT_W, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, in_r.x - row_r.x - 8.0f32, row_r.h)
+    let res: marrow.InputResult = marrow.Ui.text_edit("${id}.in", text, "", 20u32, in_r, 0u8)
+    let next: f32 = val
+    if res.changed {
+        text = res.value.clone()
+        if parse_f32_opt(text) is .Some(pv) {
+            next = math.clamp_f32(pv, lo, hi)
+        }
+    }
+    let valid: bool = match parse_f32_opt(text) {
+        .Some(pv) => pv >= lo && pv <= hi,
+        .None => false,
+    }
+    if !valid { draw_outline_1px(in_r, CFG_INVALID_RGBA) }
+    let diff: f32 = if next > def_val { next - def_val } else { def_val - next }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", diff > 0.0001f32 || !valid, rst_r) {
+        next = def_val
+        text = format_f32_4dp(def_val)
+    }
+    (next, res.focused, hov && mx < in_r.x)
+}
+
+priv fn render_str_input_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    mut val: str,
+    def_val: str,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (false, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let iw: f32 = if row_r.w > 300.0f32 { CFG_WIDE_INPUT_W } else { snap_i(row_r.w * 0.48f32) }
+    let in_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - iw), cy, iw, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, in_r.x - row_r.x - 8.0f32, row_r.h)
+    let res: marrow.InputResult = marrow.Ui.text_edit("${id}.in", val, "", 128u32, in_r, 0u8)
+    if res.changed {
+        val = res.value.clone()
+    }
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", val != def_val, rst_r) {
+        val = def_val.clone()
+    }
+    (res.focused, hov && mx < in_r.x)
+}
+
+priv fn render_cycle_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    options: [str],
+    sel: u32,
+    def_sel: u32,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (u32, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (sel, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let rst_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+    let cw: f32 = if row_r.w > 290.0f32 { CFG_CYCLE_W } else { snap_i(row_r.w * 0.42f32) }
+    let c_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - cw), cy, cw, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, c_r.x - row_r.x - 8.0f32, row_r.h)
+    let next: u32 = kit_vanilla.mc_cycle_button_sdk(th, "${id}.cyc", "", options, sel, c_r)
+    if kit_vanilla.mc_button_sdk(th, "${id}.rst", "R", next != def_sel, rst_r) {
+        next = def_sel
+    }
+    (next, hov && mx < c_r.x)
+}
+
+priv fn render_nav_row(
+    th: kit_vanilla.VanillaTheme,
+    id: str,
+    label: str,
+    btn_text: str,
+    row_r: marrow.Rect,
+    clip_r: marrow.Rect,
+    alt: bool,
+    mx: f32, my: f32, in_list: bool,
+) -> (bool, bool) needs { marrow.Ui } {
+    if !row_visible(row_r.y, row_r.h, clip_r) { return (false, false) }
+    let hov: bool = in_list && point_in_rect(mx, my, row_r)
+    draw_row_bg(row_r, hov, alt)
+    let cy: f32 = snap_i(row_r.y + (row_r.h - CFG_CTRL_H) * 0.5f32)
+    let bw: f32 = 96.0f32
+    let btn_r: marrow.Rect = marrow.rect(snap_i(row_r.x + row_r.w - bw - 2.0f32), cy, bw, CFG_CTRL_H)
+    draw_clipped_label(th, "${id}.lbl", label, row_r.x + 4.0f32, row_r.y, btn_r.x - row_r.x - 8.0f32, row_r.h)
+    let clicked: bool = kit_vanilla.mc_button_sdk(th, "${id}.btn", btn_text, true, btn_r)
+    (clicked, hov && mx < btn_r.x)
+}
+
+priv fn particle_display_name(id: str) -> str needs { marrow.Assets } {
+    localize_or("particlerain.${id}", id)
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 65u8 && b <= 90u8 { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn filter_suggestions(pool: [str], query: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let q: str = ascii_lower(query.trim())
+    if q.len() == 0u64 { return out }
+    let i: u64 = 0u64
+    while i < pool.len() && out.len() < MAX_SUGGESTIONS {
+        if pool[i].contains(q) {
+            out.push(pool[i].clone())
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn particle_edit_content_height(s: ConfigScreenState) -> f32 {
+    let is_reg: bool = s.edit_particle.particle_style == .Registered
+    let is_blk: bool = s.edit_particle.particle_style == .BlockModel
+    let is_cust: bool = s.edit_particle.particle_style == .Custom
+    let rows: u32 = 1u32 // particleStyle
+    if is_reg { rows += 1u32 }
+    if is_blk { rows += 1u32 }
+    if !s.edit_is_default { rows += 1u32 }
+    // Spawning: enabled, density, weather, precipitation, biomeList, blockList, needsSkyAccess, spawnPos
+    rows += 8u32
+    // Motion: windStrength, stormWindStrength (+ 4 if !is_reg)
+    rows += if is_reg { 2u32 } else { 6u32 }
+    let secs: u32 = 2u32
+    if !is_reg {
+        secs += 1u32
+        // Appearance: opacity, fadeType, size, distanceScaling, renderType, animateSprites, sprites, tintType
+        rows += 8u32
+        if s.edit_particle.tint_type == .Custom { rows += 1u32 }
+        if is_cust { rows += 1u32 }
+    }
+    rows.to_f32() * CFG_ROW_H + secs.to_f32() * CFG_SECTION_H + 6.0f32
+}
+
+priv fn compute_content_height(s: ConfigScreenState, sug_count: u64, in_world: bool) -> f32 {
+    match s.view {
+        .Main => {
+            if s.active_tab == TAB_PARTICLES {
+                (s.draft_particles.len() + 1u64).to_f32() * CFG_ROW_H + 6.0f32
+            } else if s.active_tab == TAB_PERF {
+                4.0f32 * CFG_ROW_H + 4.0f32
+            } else if s.active_tab == TAB_SOUND {
+                3.0f32 * CFG_ROW_H + 4.0f32
+            } else if s.active_tab == TAB_WIND {
+                4.0f32 * CFG_ROW_H + 4.0f32
+            } else {
+                13.0f32 * CFG_ROW_H + 4.0f32
+            }
+        },
+        .ParticleEdit => particle_edit_content_height(s),
+        .IgnoreBlocks => {
+            let n: u64 = s.draft.compat.weather_ignore_blocks.entries.len()
+            let extra: u64 = if !in_world { 1u64 } else { sug_count }
+            2.0f32 * CFG_ROW_H + (n + extra).to_f32() * CFG_LIST_ROW_H + 8.0f32
+        },
+        .ParticleBiomes => {
+            let n: u64 = s.edit_particle.biome_list.entries.len()
+            let extra: u64 = if !in_world { 1u64 } else { sug_count }
+            2.0f32 * CFG_ROW_H + (n + extra).to_f32() * CFG_LIST_ROW_H + 8.0f32
+        },
+        .ParticleBlocks => {
+            let n: u64 = s.edit_particle.block_list.entries.len()
+            let extra: u64 = if !in_world { 1u64 } else { sug_count }
+            2.0f32 * CFG_ROW_H + (n + extra).to_f32() * CFG_LIST_ROW_H + 8.0f32
+        },
+        .ParticleSprites => {
+            let n: u64 = s.edit_particle.sprite_locations.len()
+            CFG_ROW_H + n.to_f32() * CFG_LIST_ROW_H + 8.0f32
+        },
+    }
+}
+
+priv fn render_whitelist_body(
+    th: kit_vanilla.VanillaTheme,
+    mut wl: Whitelist,
+    mut add_text: str,
+    sugs: [str],
+    wiki_url: str,
+    in_world: bool,
+    list_r: marrow.Rect,
+    start_y: f32,
+    mx: f32, my: f32, in_list: bool,
+) -> bool needs { marrow.Ui, marrow.Assets } {
+    let focused: bool = false
+    let y: f32 = start_y
+
+    // Row 0: List mode (Whitelist/Blacklist) + View common tags online
+    if row_visible(y, CFG_ROW_H, list_r) {
+        let cy: f32 = snap_i(y + 2.0f32)
+        let mode_lbl: str = if wl.is_whitelist {
+            localize_or("particlerain.whitelist", "Whitelist")
+        } else {
+            localize_or("particlerain.blacklist", "Blacklist")
+        }
+        let prefix: str = localize_or("particlerain.isWhitelist", "List mode")
+        let half_w: f32 = snap_i((list_r.w - 10.0f32) * 0.5f32)
+        if kit_vanilla.mc_button_sdk(th, "pr.wl.mode", "${prefix}: ${mode_lbl}", true, marrow.rect(list_r.x + 2.0f32, cy, half_w, CFG_CTRL_H)) {
+            wl.is_whitelist = !wl.is_whitelist
+        }
+        let wiki_lbl: str = localize_or("particlerain.wikiLink", "View common tags online")
+        if kit_vanilla.mc_button_sdk(th, "pr.wl.wiki", wiki_lbl, true, marrow.rect(list_r.x + 6.0f32 + half_w, cy, half_w, CFG_CTRL_H)) {
+            let _ok: bool = marrow.Ui.confirm_open_url(wiki_url)
+        }
+    }
+    y += CFG_ROW_H
+
+    // Row 1: Add input + Add button
+    if row_visible(y, CFG_ROW_H, list_r) {
+        let cy: f32 = snap_i(y + 2.0f32)
+        let add_w: f32 = 54.0f32
+        let in_r: marrow.Rect = marrow.rect(list_r.x + 2.0f32, cy, list_r.w - add_w - 8.0f32, CFG_CTRL_H)
+        let res: marrow.InputResult = marrow.Ui.text_edit("pr.wl.add_in", add_text, "ns:id or #ns:tag", 128u32, in_r, 0u8)
+        if res.changed { add_text = res.value.clone() }
+        if res.focused { focused = true }
+        let trimmed: str = add_text.trim()
+        let ok: bool = is_valid_whitelist_entry(trimmed) && wl.entries.len() < MAX_LIST_ENTRIES && !has_str(wl.entries.view_of(), trimmed)
+        if trimmed.len() > 0u64 && !is_valid_whitelist_entry(trimmed) {
+            draw_outline_1px(in_r, CFG_INVALID_RGBA)
+        }
+        let btn_r: marrow.Rect = marrow.rect(list_r.x + list_r.w - add_w - 2.0f32, cy, add_w, CFG_CTRL_H)
+        if kit_vanilla.mc_button_sdk(th, "pr.wl.add_btn", "Add", ok, btn_r) {
+            wl.entries.push(trimmed.clone())
+            wl.compile()
+            add_text = ""
+        }
+    }
+    y += CFG_ROW_H
+
+    // Suggestions (or offline hint)
+    if !in_world {
+        if row_visible(y, CFG_LIST_ROW_H, list_r) {
+            let msg: str = localize_or("particlerain.suggest", "Enter a world to see suggestions")
+            kit_vanilla.mc_label_styled_sdk("pr.wl.hint", "[!] ${msg}", snap_i(list_r.x + 4.0f32), snap_i(y + 5.0f32), 1.0f32, CFG_WARN_INK, true)
+        }
+        y += CFG_LIST_ROW_H
+    } else {
+        let si: u64 = 0u64
+        while si < sugs.len() {
+            if row_visible(y, CFG_LIST_ROW_H, list_r) {
+                let sr: marrow.Rect = marrow.rect(list_r.x + 2.0f32, snap_i(y + 1.0f32), list_r.w - 4.0f32, CFG_CTRL_H)
+                if kit_vanilla.mc_button_sdk(th, "pr.wl.sug.${si}", "+ ${sugs[si]}", true, sr) {
+                    if !has_str(wl.entries.view_of(), sugs[si]) && wl.entries.len() < MAX_LIST_ENTRIES {
+                        wl.entries.push(sugs[si].clone())
+                        wl.compile()
+                    }
+                    add_text = ""
+                }
+            }
+            y += CFG_LIST_ROW_H
+            si += 1u64
+        }
+    }
+
+    // Existing entries
+    let rem_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < wl.entries.len() {
+        let rr: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_LIST_ROW_H)
+        if row_visible(y, CFG_LIST_ROW_H, list_r) {
+            let hov: bool = in_list && point_in_rect(mx, my, rr)
+            draw_row_bg(rr, hov, (i & 1u64) == 1u64)
+            let rm_r: marrow.Rect = marrow.rect(snap_i(rr.x + rr.w - 18.0f32), snap_i(y + 1.0f32), 16.0f32, CFG_CTRL_H)
+            draw_clipped_label(th, "pr.wl.e.${i}", wl.entries[i], rr.x + 4.0f32, y, rm_r.x - rr.x - 8.0f32, CFG_LIST_ROW_H)
+            if kit_vanilla.mc_button_sdk(th, "pr.wl.rm.${i}", "x", true, rm_r) {
+                rem_idx = .Some(i)
+            }
+        }
+        y += CFG_LIST_ROW_H
+        i += 1u64
+    }
+    if rem_idx is .Some(ri) {
+        remove_str_at(mut wl.entries, ri)
+        wl.compile()
+    }
+    focused
+}
+
+priv fn ensure_suggestions_loaded(mut s: ConfigScreenState, kh: KnownHashes, in_world: bool) needs { marrow.Data } {
+    if !in_world { return }
+    if (s.view == .IgnoreBlocks || s.view == .ParticleBlocks) && !s.block_sug_loaded {
+        let ids: Vec<str> = read_registry_id_list(kh.reg_block)
+        let tags: Vec<str> = read_tag_id_list(marrow.TAG_KIND_BLOCK)
+        let i: u64 = 0u64
+        while i < tags.len() { ids.push(tags[i].clone()); i += 1u64 }
+        s.block_suggestions = move ids
+        s.block_sug_loaded = true
+    } else if s.view == .ParticleBiomes && !s.biome_sug_loaded {
+        let ids: Vec<str> = read_registry_id_list(kh.reg_biome)
+        let tags: Vec<str> = read_tag_id_list(marrow.TAG_KIND_BIOME)
+        let i: u64 = 0u64
+        while i < tags.len() { ids.push(tags[i].clone()); i += 1u64 }
+        s.biome_suggestions = move ids
+        s.biome_sug_loaded = true
+    }
+}
+
+/// Renders the native Minecraft Particle Rain configuration screen.
+pub fn render_config_screen(
+    mut s: ConfigScreenState,
+    kh: KnownHashes,
+    in_world: bool,
+    high_contrast: bool,
+) -> ConfigScreenAction needs { marrow.Ui, marrow.Input, marrow.Assets, marrow.Data } {
+    let (vw, vh): (f32, f32) = marrow.Ui.viewport()
+    if !std.f32.is_finite(vw) || !std.f32.is_finite(vh) || vw < 160.0f32 || vh < 120.0f32 {
+        return .None
+    }
+    ensure_suggestions_loaded(mut s, kh, in_world)
+
+    let th: kit_vanilla.VanillaTheme = if high_contrast {
+        kit_vanilla.VanillaTheme.high_contrast()
+    } else {
+        kit_vanilla.VanillaTheme.dark()
+    }
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+
+    let full_r: marrow.Rect = marrow.rect(0.0f32, 0.0f32, vw, vh)
+    draw_solid_rect(full_r, CFG_BACKDROP_RGBA)
+    let _bg: marrow.Interaction = marrow.Ui.sense("pr.cfg.backdrop", marrow.UiRole.Panel, "", full_r)
+    marrow.Ui.capture_mouse()
+
+    let show_tabs: bool = s.view == .Main
+    let tab_h: f32 = if show_tabs { CFG_TAB_H } else { 0.0f32 }
+    let panel_w: f32 = snap_i(math.clamp_f32(vw - 24.0f32, 260.0f32, CFG_PANEL_MAX_W))
+    let panel_h: f32 = snap_i(math.clamp_f32(vh - tab_h - 16.0f32, 140.0f32, CFG_PANEL_MAX_H))
+    let total_h: f32 = panel_h + tab_h
+    let panel_x: f32 = snap_i((vw - panel_w) * 0.5f32)
+    let top_y: f32 = snap_i((vh - total_h) * 0.5f32)
+    let panel_y: f32 = top_y + tab_h
+    let panel_r: marrow.Rect = marrow.rect(panel_x, panel_y, panel_w, panel_h)
+
+    marrow.Ui.r#region("pr.cfg.panel_region", marrow.rect(panel_x, top_y, panel_w, total_h), true)
+
+    let title: str = match s.view {
+        .Main => localize_or("particlerain.title", "Particle Rain Config"),
+        .ParticleEdit => if s.edit_orig_id.len() == 0u64 {
+            localize_or("particlerain.addNew", "Add new")
+        } else {
+            particle_display_name(s.edit_particle.id)
+        },
+        .IgnoreBlocks => localize_or("particlerain.weatherIgnoreBlocks", "Blocks weather ignores"),
+        .ParticleBiomes => localize_or("particlerain.biomeList", "Biomes list"),
+        .ParticleBlocks => localize_or("particlerain.blockList", "Blocks list"),
+        .ParticleSprites => localize_or("particlerain.spriteLocations", "Sprites"),
+    }
+    kit_vanilla.container_panel_sdk(th, "pr.cfg.panel", title, panel_r)
+
+    if show_tabs {
+        let tab_r: marrow.Rect = marrow.rect(panel_x + 6.0f32, top_y, panel_w - 12.0f32, CFG_TAB_H)
+        let tab_labels: [str; 5] = ["Particles", "Perf", "Sound", "Wind", "Compat"]
+        let next_tab: u32 = kit_vanilla.mc_tabs_sdk(th, "pr.cfg.tab", tab_labels, s.active_tab, tab_r)
+        if next_tab != s.active_tab {
+            s.active_tab = next_tab
+            s.scroll_y = 0.0f32
+            s.any_input_focused = false
+            marrow.Ui.set_scroll_offset("pr.cfg.scroll", 0.0f32)
+            marrow.Ui.set_focus(0u64)
+        }
+    }
+
+    let sugs: Vec<str> = match s.view {
+        .IgnoreBlocks => filter_suggestions(s.block_suggestions.view_of(), s.add_text),
+        .ParticleBlocks => filter_suggestions(s.block_suggestions.view_of(), s.add_text),
+        .ParticleBiomes => filter_suggestions(s.biome_suggestions.view_of(), s.add_text),
+        _ => Vec.new<str>(),
+    }
+
+    let well_r: marrow.Rect = marrow.rect(panel_x + CFG_PAD, panel_y + CFG_HEADER_H, panel_w - CFG_PAD * 2.0f32, panel_h - CFG_HEADER_H - CFG_FOOTER_H)
+    let inner: marrow.Rect = kit_vanilla.mc_list_well_sdk(th, "pr.cfg.well", well_r)
+    let content_h: f32 = compute_content_height(s, sugs.len(), in_world)
+    let needs_scroll: bool = content_h > inner.h
+    let list_w: f32 = if needs_scroll { inner.w - CFG_SCROLLBAR_W - 2.0f32 } else { inner.w }
+    let list_r: marrow.Rect = marrow.rect(inner.x, inner.y, list_w, inner.h)
+
+    if needs_scroll {
+        let wheel_y: f32 = marrow.Ui.scroll_offset("pr.cfg.scroll", inner, content_h, inner.h, 18.0f32)
+        let track_r: marrow.Rect = marrow.rect(inner.x + inner.w - CFG_SCROLLBAR_W, inner.y, CFG_SCROLLBAR_W, inner.h)
+        let next_y: f32 = kit_vanilla.mc_scrollbar_sdk(th, "pr.cfg.scrollbar", track_r, inner.h, content_h, wheel_y)
+        if next_y != wheel_y {
+            marrow.Ui.set_scroll_offset("pr.cfg.scroll", next_y)
+        }
+        s.scroll_y = next_y
+    } else {
+        s.scroll_y = 0.0f32
+    }
+
+    let (mx, my): (f32, f32) = marrow.Input.mouse_pos()
+    let in_list: bool = point_in_rect(mx, my, list_r)
+    let focused: bool = false
+    let tip_title: str = ""
+    let tip_body: str = ""
+    let def_cfg: ConfigData = ConfigData.defaults()
+    let start_y: f32 = snap_i(list_r.y + 2.0f32 - s.scroll_y)
+    let pending_view: Option<ConfigView> = .None
+
+    marrow.Ui.push_clip(list_r)
+
+    match s.view {
+        .Main => {
+            if s.active_tab == TAB_PARTICLES {
+                let y: f32 = start_y
+                let rem_idx: Option<u64> = .None
+                let edit_idx: Option<u64> = .None
+                let i: u64 = 0u64
+                while i < s.draft_particles.len() {
+                    let rr: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H)
+                    if row_visible(y, CFG_ROW_H, list_r) {
+                        let hov: bool = in_list && point_in_rect(mx, my, rr)
+                        draw_row_bg(rr, hov, (i & 1u64) == 1u64)
+                        let pid: str = s.draft_particles[i].id.clone()
+                        let is_def: bool = find_particle_idx(s.pack_particles.view_of(), pid).is_some()
+                        let cy: f32 = snap_i(y + 2.0f32)
+                        let right_x: f32 = rr.x + rr.w - 2.0f32
+                        if !is_def {
+                            let rm_r: marrow.Rect = marrow.rect(snap_i(right_x - 16.0f32), cy, 16.0f32, CFG_CTRL_H)
+                            if kit_vanilla.mc_button_sdk(th, "pr.p.rm.${i}", "x", true, rm_r) {
+                                rem_idx = .Some(i)
+                            }
+                            right_x = rm_r.x - 4.0f32
+                        }
+                        let edit_w: f32 = 48.0f32
+                        let ed_r: marrow.Rect = marrow.rect(snap_i(right_x - edit_w), cy, edit_w, CFG_CTRL_H)
+                        if kit_vanilla.mc_button_sdk(th, "pr.p.ed.${i}", "Edit", true, ed_r) {
+                            edit_idx = .Some(i)
+                        }
+                        let tog_w: f32 = 44.0f32
+                        let tg_r: marrow.Rect = marrow.rect(snap_i(ed_r.x - 4.0f32 - tog_w), cy, tog_w, CFG_CTRL_H)
+                        let en: bool = s.draft_particles[i].enabled
+                        if kit_vanilla.mc_button_sdk(th, "pr.p.tg.${i}", if en { "ON" } else { "OFF" }, true, tg_r) {
+                            s.draft_particles[i].enabled = !en
+                        }
+                        let nm: str = particle_display_name(pid)
+                        draw_clipped_label(th, "pr.p.lbl.${i}", nm, rr.x + 4.0f32, y, tg_r.x - rr.x - 8.0f32, CFG_ROW_H)
+                    }
+                    y += CFG_ROW_H
+                    i += 1u64
+                }
+                if row_visible(y, CFG_ROW_H, list_r) {
+                    let add_lbl: str = localize_or("particlerain.addNew", "Add new")
+                    let ar: marrow.Rect = marrow.rect(list_r.x + 2.0f32, snap_i(y + 2.0f32), list_r.w - 4.0f32, CFG_CTRL_H)
+                    if kit_vanilla.mc_button_sdk(th, "pr.p.add", add_lbl, s.draft_particles.len() < MAX_PARTICLE_DEFS, ar) {
+                        s.edit_particle = ParticleData.defaults()
+                        s.edit_default = ParticleData.defaults()
+                        s.edit_orig_id = ""
+                        s.edit_is_default = false
+                        s.bufs.sync_particle(s.edit_particle)
+                        pending_view = .Some(.ParticleEdit)
+                    }
+                }
+                if rem_idx is .Some(ri) {
+                    remove_particle_at(mut s.draft_particles, ri)
+                } else if edit_idx is .Some(ei) {
+                    let chosen: ParticleData = clone_particle_data(s.draft_particles[ei])
+                    let pk: Option<u64> = find_particle_idx(s.pack_particles.view_of(), chosen.id)
+                    s.edit_is_default = pk.is_some()
+                    s.edit_default = match pk {
+                        .Some(pi) => clone_particle_data(s.pack_particles[pi]),
+                        .None => ParticleData.defaults(),
+                    }
+                    s.edit_orig_id = chosen.id.clone()
+                    s.bufs.sync_particle(chosen)
+                    s.edit_particle = move chosen
+                    pending_view = .Some(.ParticleEdit)
+                }
+            } else if s.active_tab == TAB_PERF {
+                let y: f32 = start_y
+                let l0: str = localize_or("particlerain.particleAmount", "Particle amount")
+                let (v0, f0, h0) = render_int_input_row(th, "pr.perf.amt", l0, "", mut s.bufs.perf_amount, s.draft.perf.particle_amount, def_cfg.perf.particle_amount, 0i32, MAX_PARTICLE_AMOUNT, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.perf.particle_amount = v0
+                if f0 { focused = true }
+                if h0 { tip_title = l0; tip_body = localize_or("particlerain.particleAmount.description", "The mod will attempt to spawn this many particles") }
+                y += CFG_ROW_H
+
+                let l1: str = localize_or("particlerain.particleStormDensity", "Storm particle spawn multiplier")
+                let (v1, f1, h1) = render_f32_input_row(th, "pr.perf.storm", l1, mut s.bufs.perf_storm, s.draft.perf.particle_storm_density, def_cfg.perf.particle_storm_density, 0.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.perf.particle_storm_density = v1
+                if f1 { focused = true }
+                if h1 { tip_title = l1; tip_body = localize_or("particlerain.particleStormDensity.description", "Will spawn particles more aggressively without exceeding particle amount") }
+                y += CFG_ROW_H
+
+                let l2: str = localize_or("particlerain.particleDistance", "Sky particle render distance")
+                let (v2, f2, h2) = render_int_input_row(th, "pr.perf.dist", l2, "blocks", mut s.bufs.perf_dist, s.draft.perf.particle_distance, def_cfg.perf.particle_distance, 1i32, MAX_PARTICLE_DISTANCE, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.perf.particle_distance = v2
+                if f2 { focused = true }
+                if h2 { tip_title = l2; tip_body = localize_or("particlerain.particleDistance.description", "How many blocks away particles will appear.") }
+                y += CFG_ROW_H
+
+                let l3: str = localize_or("particlerain.surfaceRange", "Surface particle render distance")
+                let (v3, f3, h3) = render_int_input_row(th, "pr.perf.surf", l3, "blocks", mut s.bufs.perf_surface, s.draft.perf.surface_range, def_cfg.perf.surface_range, 1i32, MAX_SURFACE_RANGE, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.perf.surface_range = v3
+                if f3 { focused = true }
+                if h3 { tip_title = l3; tip_body = localize_or("particlerain.surfaceRange.description", "How many blocks away surface particles will appear.") }
+            } else if s.active_tab == TAB_SOUND {
+                let y: f32 = start_y
+                let (rv, _) = render_slider_f32_row(th, "pr.snd.rain", localize_or("particlerain.rainVolume", "Rain volume"), format_percent_or_off(s.draft.sound.rain_volume), s.draft.sound.rain_volume, def_cfg.sound.rain_volume, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.sound.rain_volume = rv
+                y += CFG_ROW_H
+                let (sv, _) = render_slider_f32_row(th, "pr.snd.snow", localize_or("particlerain.snowVolume", "Snow volume"), format_percent_or_off(s.draft.sound.snow_volume), s.draft.sound.snow_volume, def_cfg.sound.snow_volume, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.sound.snow_volume = sv
+                y += CFG_ROW_H
+                let (wv, _) = render_slider_f32_row(th, "pr.snd.wind", localize_or("particlerain.windVolume", "Wind volume"), format_percent_or_off(s.draft.sound.wind_volume), s.draft.sound.wind_volume, def_cfg.sound.wind_volume, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.sound.wind_volume = wv
+            } else if s.active_tab == TAB_WIND {
+                let y: f32 = start_y
+                let (v0, f0, _) = render_f32_input_row(th, "pr.w.str", localize_or("particlerain.strength", "Strength"), mut s.bufs.wind_strength, s.draft.wind.strength, def_cfg.wind.strength, -2.0f32, 2.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.wind.strength = v0
+                if f0 { focused = true }
+                y += CFG_ROW_H
+
+                let l1: str = localize_or("particlerain.gustFrequency", "Gust frequency")
+                let (v1, f1, h1) = render_f32_input_row(th, "pr.w.gust", l1, mut s.bufs.wind_gust, s.draft.wind.gust_frequency, def_cfg.wind.gust_frequency, 0.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.wind.gust_frequency = v1
+                if f1 { focused = true }
+                if h1 { tip_title = l1; tip_body = localize_or("particlerain.gustFrequency.description", "Lower frequency increases the length of each wind gust.") }
+                y += CFG_ROW_H
+
+                let l2: str = localize_or("particlerain.modulationSpeed", "Modulation speed")
+                let (v2, f2, h2) = render_f32_input_row(th, "pr.w.mod", l2, mut s.bufs.wind_mod, s.draft.wind.modulation_speed, def_cfg.wind.modulation_speed, 0.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.wind.modulation_speed = v2
+                if f2 { focused = true }
+                if h2 { tip_title = l2; tip_body = localize_or("particlerain.modulationSpeed.description", "How fast the wind shifts over time.") }
+                y += CFG_ROW_H
+
+                let l3: str = localize_or("particlerain.yLevelAdjustment", "Y-level wind adjustment")
+                let (v3, h3) = render_bool_row(th, "pr.w.yadj", l3, s.draft.wind.y_level_adjustment, def_cfg.wind.y_level_adjustment, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.wind.y_level_adjustment = v3
+                if h3 { tip_title = l3; tip_body = localize_or("particlerain.yLevelAdjustment.description", "Makes wind stronger higher up, and disabled below ground level.") }
+            } else {
+                let y: f32 = start_y
+                let (b0, _) = render_bool_row(th, "pr.c.drain", localize_or("particlerain.renderDefaultRain", "Render default rain"), s.draft.compat.render_default_rain, def_cfg.compat.render_default_rain, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.render_default_rain = b0; y += CFG_ROW_H
+
+                let (b1, _) = render_bool_row(th, "pr.c.dsnow", localize_or("particlerain.renderDefaultSnow", "Render default snow"), s.draft.compat.render_default_snow, def_cfg.compat.render_default_snow, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.render_default_snow = b1; y += CFG_ROW_H
+
+                let ls: str = localize_or("particlerain.doDefaultSplashing", "Do default splashing")
+                let (b2, h2) = render_bool_row(th, "pr.c.dspl", ls, s.draft.compat.do_default_splashing, def_cfg.compat.do_default_splashing, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.do_default_splashing = b2
+                if h2 { tip_title = ls; tip_body = localize_or("particlerain.doDefaultSplashing.description", "Displays the default splash particles.") }
+                y += CFG_ROW_H
+
+                let lwt: str = localize_or("particlerain.waterTint", "Tint water particles with biome colors")
+                let (b3, h3) = render_bool_row(th, "pr.c.wt", lwt, s.draft.compat.water_tint, def_cfg.compat.water_tint, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.water_tint = b3
+                if h3 { tip_title = lwt; tip_body = localize_or("particlerain.waterTint.description", "Applies color to rain, streaks, drops, and splashes.") }
+                y += CFG_ROW_H
+
+                let ltm: str = localize_or("particlerain.tintMix", "Water sky color contribution")
+                let (tm, h4) = render_slider_f32_row(th, "pr.c.tm", ltm, format_percent(s.draft.compat.tint_mix), s.draft.compat.tint_mix, def_cfg.compat.tint_mix, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.tint_mix = tm
+                if h4 { tip_title = ltm; tip_body = localize_or("particlerain.tintMix.description", "How much tinted water particles reflect the sky color instead of the water color.") }
+                y += CFG_ROW_H
+
+                let (b5, _) = render_bool_row(th, "pr.c.sh", localize_or("particlerain.dontTintWithShaders", "Don't tint water with shaderpack"), s.draft.compat.dont_tint_with_shaders, def_cfg.compat.dont_tint_with_shaders, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.dont_tint_with_shaders = b5; y += CFG_ROW_H
+
+                let lcb: str = localize_or("particlerain.crossBiomeBorder", "Cross climate borders")
+                let (b6, h6) = render_bool_row(th, "pr.c.cb", lcb, s.draft.compat.cross_biome_border, def_cfg.compat.cross_biome_border, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.cross_biome_border = b6
+                if h6 { tip_title = lcb; tip_body = localize_or("particlerain.crossBiomeBorder.description", "Allows particles to drift into climates with a different temperature.") }
+                y += CFG_ROW_H
+
+                let lht: str = localize_or("particlerain.useHeightmapTemp", "Use heightmap temperature")
+                let (b7, h7) = render_bool_row(th, "pr.c.ht", lht, s.draft.compat.use_heightmap_temp, def_cfg.compat.use_heightmap_temp, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.use_heightmap_temp = b7
+                if h7 { tip_title = lht; tip_body = localize_or("particlerain.useHeightmapTemp.description", "Prevents snow falling where it should be raining.") }
+                y += CFG_ROW_H
+
+                let lig: str = localize_or("particlerain.weatherIgnoreBlocks", "Blocks weather ignores")
+                let nign: u64 = s.draft.compat.weather_ignore_blocks.entries.len()
+                let (open_ign, h8) = render_nav_row(th, "pr.c.ign", lig, "Edit (${nign})", marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                if open_ign { pending_view = .Some(.IgnoreBlocks) }
+                if h8 { tip_title = lig; tip_body = localize_or("particlerain.weatherIgnoreBlocks.description", "Weather spawns under and falls through these blocks.") }
+                y += CFG_ROW_H
+
+                let ldl: str = localize_or("particlerain.doSpawnHeightLimit", "Limit spawn height")
+                let (b9, h9) = render_bool_row(th, "pr.c.dhl", ldl, s.draft.compat.do_spawn_height_limit, def_cfg.compat.do_spawn_height_limit, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.do_spawn_height_limit = b9
+                if h9 { tip_title = ldl; tip_body = localize_or("particlerain.doSpawnHeightLimit.description", "Prevents weather particles from spawning above cloud height.") }
+                y += CFG_ROW_H
+
+                let lhl: str = localize_or("particlerain.spawnHeightLimit", "Spawn height limit")
+                let hl_hint: str = if s.draft.compat.spawn_height_limit == 0i32 { localize_or("particlerain.auto", "Automatic") } else { "Y" }
+                let (hlv, f10, h10) = render_int_input_row(th, "pr.c.hl", lhl, hl_hint, mut s.bufs.compat_height, s.draft.compat.spawn_height_limit, 0i32, -2048i32, 2048i32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.spawn_height_limit = hlv
+                if f10 { focused = true }
+                if h10 { tip_title = lhl; tip_body = localize_or("particlerain.spawnHeightLimit.description", "0 uses the current world cloud height.") }
+                y += CFG_ROW_H
+
+                let lrp: str = localize_or("particlerain.rippleUsePackRes", "Use pack resolution for ripples")
+                let (b11, h11) = render_bool_row(th, "pr.c.rpr", lrp, s.draft.compat.ripple_use_pack_res, def_cfg.compat.ripple_use_pack_res, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.draft.compat.ripple_use_pack_res = b11
+                if h11 { tip_title = lrp; tip_body = localize_or("particlerain.rippleUsePackRes.description", "Uses the resolution of the campfire smoke particle.") }
+                y += CFG_ROW_H
+
+                let (rrv, f12, _) = render_int_input_row(th, "pr.c.rr", localize_or("particlerain.rippleRes", "Ripple texture resolution"), "4-256", mut s.bufs.compat_ripple, s.draft.compat.ripple_res, 16i32, 4i32, 256i32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.draft.compat.ripple_res = rrv
+                if f12 { focused = true }
+            }
+        },
+        .ParticleEdit => {
+            let y: f32 = start_y
+            let alt: bool = false
+            let style_opts: [str; 3] = [
+                localize_or("particlerain.ParticleStyle.CUSTOM", "Customisable"),
+                localize_or("particlerain.ParticleStyle.BLOCK_MODEL", "Block model"),
+                localize_or("particlerain.ParticleStyle.REGISTERED", "Registered"),
+            ]
+            let (st_u, _) = render_cycle_row(th, "pr.pe.style", localize_or("particlerain.particleStyle", "Particle style"), style_opts, particle_style_to_u32(s.edit_particle.particle_style), particle_style_to_u32(s.edit_default.particle_style), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)
+            s.edit_particle.particle_style = particle_style_from_u32(st_u)
+            y += CFG_ROW_H; alt = !alt
+
+            let is_reg: bool = s.edit_particle.particle_style == .Registered
+            let is_blk: bool = s.edit_particle.particle_style == .BlockModel
+            let is_cust: bool = s.edit_particle.particle_style == .Custom
+
+            if is_reg {
+                let (fr, _) = render_str_input_row(th, "pr.pe.reg", localize_or("particlerain.registeredParticleId", "Particle to spawn"), mut s.edit_particle.registered_particle_id, s.edit_default.registered_particle_id, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)
+                if fr { focused = true }
+                y += CFG_ROW_H; alt = !alt
+            }
+            if is_blk {
+                let (fb, _) = render_str_input_row(th, "pr.pe.blk", localize_or("particlerain.blockId", "Block model"), mut s.edit_particle.block_id, s.edit_default.block_id, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)
+                if fb { focused = true }
+                y += CFG_ROW_H; alt = !alt
+            }
+            if !s.edit_is_default {
+                let (fi, _) = render_str_input_row(th, "pr.pe.id", localize_or("particlerain.id", "Particle ID"), mut s.edit_particle.id, s.edit_default.id, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, alt, mx, my, in_list)
+                if fi { focused = true }
+                y += CFG_ROW_H; alt = !alt
+            }
+
+            draw_section_header("pr.pe.sec_sp", localize_or("particlerain.spawning", "Spawning"), list_r.x, y, list_r.w, list_r)
+            y += CFG_SECTION_H
+
+            let (en, _) = render_bool_row(th, "pr.pe.en", localize_or("particlerain.enabled", "Enabled"), s.edit_particle.enabled, s.edit_default.enabled, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+            s.edit_particle.enabled = en; y += CFG_ROW_H
+
+            let lden: str = localize_or("particlerain.density", "Relative density")
+            let (den, hden) = render_slider_f32_row(th, "pr.pe.den", lden, format_percent(s.edit_particle.density), s.edit_particle.density, s.edit_default.density, 0.0f32, 1.0f32, 0.001f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+            s.edit_particle.density = den
+            if hden { tip_title = lden; tip_body = localize_or("particlerain.density.description", "Spawn frequency relative to overall particle density.") }
+            y += CFG_ROW_H
+
+            let w_opts: [str; 6] = [
+                localize_or("particlerain.Weather.DURING_WEATHER", "During weather"),
+                localize_or("particlerain.Weather.ONLY_DURING_NORMAL_WEATHER", "Normal weather"),
+                localize_or("particlerain.Weather.ONLY_DURING_STORMY_WEATHER", "Stormy weather"),
+                localize_or("particlerain.Weather.AFTER_WEATHER", "After weather"),
+                localize_or("particlerain.Weather.CLEAR", "Clear skies"),
+                localize_or("particlerain.Weather.ALWAYS", "Always"),
+            ]
+            let (wu, _) = render_cycle_row(th, "pr.pe.w", localize_or("particlerain.weather", "When to spawn"), w_opts, weather_to_u32(s.edit_particle.weather), weather_to_u32(s.edit_default.weather), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+            s.edit_particle.weather = weather_from_u32(wu); y += CFG_ROW_H
+
+            // Precipitation multi-toggle row (Rain / Snow / None)
+            let pr_r: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H)
+            if row_visible(y, CFG_ROW_H, list_r) {
+                let hov: bool = in_list && point_in_rect(mx, my, pr_r)
+                draw_row_bg(pr_r, hov, true)
+                let cy: f32 = snap_i(y + 2.0f32)
+                let rst_r: marrow.Rect = marrow.rect(snap_i(pr_r.x + pr_r.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+                let bw: f32 = 44.0f32
+                let rn_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - bw), cy, bw, CFG_CTRL_H)
+                let sn_r: marrow.Rect = marrow.rect(snap_i(rn_r.x - 2.0f32 - bw), cy, bw, CFG_CTRL_H)
+                let ra_r: marrow.Rect = marrow.rect(snap_i(sn_r.x - 2.0f32 - bw), cy, bw, CFG_CTRL_H)
+                draw_clipped_label(th, "pr.pe.pr.lbl", localize_or("particlerain.precipitation", "Biome precipitation"), pr_r.x + 4.0f32, y, ra_r.x - pr_r.x - 8.0f32, CFG_ROW_H)
+                let m: u8 = s.edit_particle.precipitation_mask
+                let has_r: bool = (m & PRECIP_BIT_RAIN) != 0u8
+                let has_s: bool = (m & PRECIP_BIT_SNOW) != 0u8
+                let has_n: bool = (m & PRECIP_BIT_NONE) != 0u8
+                if kit_vanilla.mc_button_sdk(th, "pr.pe.pr.r", if has_r { "[Rain]" } else { "Rain" }, true, ra_r) {
+                    m = m ^ PRECIP_BIT_RAIN
+                }
+                if kit_vanilla.mc_button_sdk(th, "pr.pe.pr.s", if has_s { "[Snow]" } else { "Snow" }, true, sn_r) {
+                    m = m ^ PRECIP_BIT_SNOW
+                }
+                if kit_vanilla.mc_button_sdk(th, "pr.pe.pr.n", if has_n { "[None]" } else { "None" }, true, rn_r) {
+                    m = m ^ PRECIP_BIT_NONE
+                }
+                if kit_vanilla.mc_button_sdk(th, "pr.pe.pr.rst", "R", m != s.edit_default.precipitation_mask, rst_r) {
+                    m = s.edit_default.precipitation_mask
+                }
+                s.edit_particle.precipitation_mask = m
+            }
+            y += CFG_ROW_H
+
+            let nb: u64 = s.edit_particle.biome_list.entries.len()
+            let (ob, _) = render_nav_row(th, "pr.pe.biomes", localize_or("particlerain.biomeList", "Biomes list"), "Edit (${nb})", marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+            if ob { pending_view = .Some(.ParticleBiomes) }
+            y += CFG_ROW_H
+
+            let nbl: u64 = s.edit_particle.block_list.entries.len()
+            let (obl, _) = render_nav_row(th, "pr.pe.blocks", localize_or("particlerain.blockList", "Blocks list"), "Edit (${nbl})", marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+            if obl { pending_view = .Some(.ParticleBlocks) }
+            y += CFG_ROW_H
+
+            let (nsa, _) = render_bool_row(th, "pr.pe.sky", localize_or("particlerain.needsSkyAccess", "Requires access to sky"), s.edit_particle.needs_sky_access, s.edit_default.needs_sky_access, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+            s.edit_particle.needs_sky_access = nsa; y += CFG_ROW_H
+
+            let sp_opts: [str; 5] = [
+                localize_or("particlerain.SpawnPos.SKY", "Sky"),
+                localize_or("particlerain.SpawnPos.BLOCK_SIDES", "Block sides"),
+                localize_or("particlerain.SpawnPos.BLOCK_BOTTOM", "Block bottom"),
+                localize_or("particlerain.SpawnPos.BLOCK_TOP", "Block top"),
+                localize_or("particlerain.SpawnPos.WORLD_SURFACE", "World surface"),
+            ]
+            let (spu, _) = render_cycle_row(th, "pr.pe.sp", localize_or("particlerain.spawnPos", "Spawn position"), sp_opts, spawn_pos_to_u32(s.edit_particle.spawn_pos), spawn_pos_to_u32(s.edit_default.spawn_pos), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+            s.edit_particle.spawn_pos = spawn_pos_from_u32(spu); y += CFG_ROW_H
+
+            draw_section_header("pr.pe.sec_mo", localize_or("particlerain.motion", "Motion"), list_r.x, y, list_r.w, list_r)
+            y += CFG_SECTION_H
+
+            let (ws, fws, _) = render_f32_input_row(th, "pr.pe.ws", localize_or("particlerain.windStrength", "Wind strength"), mut s.bufs.p_wind, s.edit_particle.wind_strength, s.edit_default.wind_strength, -10.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+            s.edit_particle.wind_strength = ws; if fws { focused = true }; y += CFG_ROW_H
+
+            let (sws, fsws, _) = render_f32_input_row(th, "pr.pe.sws", localize_or("particlerain.stormWindStrength", "Storm wind strength"), mut s.bufs.p_storm_wind, s.edit_particle.storm_wind_strength, s.edit_default.storm_wind_strength, -10.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+            s.edit_particle.storm_wind_strength = sws; if fsws { focused = true }; y += CFG_ROW_H
+
+            if !is_reg {
+                let (gr, fgr, _) = render_f32_input_row(th, "pr.pe.gr", localize_or("particlerain.gravity", "Gravity"), mut s.bufs.p_gravity, s.edit_particle.gravity, s.edit_default.gravity, -10.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.edit_particle.gravity = gr; if fgr { focused = true }; y += CFG_ROW_H
+
+                let lrot: str = localize_or("particlerain.rotationAmount", "Rotation speed")
+                let (ro, fro, hro) = render_f32_input_row(th, "pr.pe.rot", lrot, mut s.bufs.p_rot, s.edit_particle.rotation_amount, s.edit_default.rotation_amount, -20.0f32, 20.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.rotation_amount = ro; if fro { focused = true }
+                if hro { tip_title = lrot; tip_body = localize_or("particlerain.rotationAmount.description", "How much the particle rotates per tick.") }
+                y += CFG_ROW_H
+
+                let (bn, fbn, _) = render_f32_input_row(th, "pr.pe.bn", localize_or("particlerain.bounciness", "Bounciness"), mut s.bufs.p_bounce, s.edit_particle.bounciness, s.edit_default.bounciness, 0.0f32, 10.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.edit_particle.bounciness = bn; if fbn { focused = true }; y += CFG_ROW_H
+
+                let secs_s: str = format_f32_2dp(s.edit_particle.lifetime.to_f32() / 20.0f32)
+                let (lf, flf, _) = render_int_input_row(th, "pr.pe.life", localize_or("particlerain.lifetime", "Maximum lifetime"), "${secs_s}s", mut s.bufs.p_life, s.edit_particle.lifetime, s.edit_default.lifetime, 1i32, 72_000i32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.lifetime = lf; if flf { focused = true }; y += CFG_ROW_H
+
+                draw_section_header("pr.pe.sec_ap", localize_or("particlerain.appearance", "Appearance"), list_r.x, y, list_r.w, list_r)
+                y += CFG_SECTION_H
+
+                let lop: str = localize_or("particlerain.opacity", "Opacity")
+                let (op, hop) = render_slider_f32_row(th, "pr.pe.op", lop, format_percent(s.edit_particle.opacity), s.edit_particle.opacity, s.edit_default.opacity, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.edit_particle.opacity = op
+                if hop { tip_title = lop; tip_body = localize_or("particlerain.opacity.description", "How see-through the particles are (0% to 100%).") }
+                y += CFG_ROW_H
+
+                let ft_opts: [str; 3] = [
+                    localize_or("particlerain.FadeType.IN_AND_OUT", "Fade in and out"),
+                    localize_or("particlerain.FadeType.OUT", "Fade out"),
+                    localize_or("particlerain.FadeType.DISTANCE", "Fade by distance"),
+                ]
+                let (ftu, _) = render_cycle_row(th, "pr.pe.ft", localize_or("particlerain.fadeType", "Fade type"), ft_opts, fade_type_to_u32(s.edit_particle.fade_type), fade_type_to_u32(s.edit_default.fade_type), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.fade_type = fade_type_from_u32(ftu); y += CFG_ROW_H
+
+                let (sz, fsz, _) = render_f32_input_row(th, "pr.pe.sz", localize_or("particlerain.size", "Size"), mut s.bufs.p_size, s.edit_particle.size, s.edit_default.size, 0.01f32, 32.0f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.edit_particle.size = sz; if fsz { focused = true }; y += CFG_ROW_H
+
+                let (ds, _) = render_slider_f32_row(th, "pr.pe.ds", localize_or("particlerain.distanceScaling", "Scale by distance"), format_percent(s.edit_particle.distance_scaling), s.edit_particle.distance_scaling, s.edit_default.distance_scaling, 0.0f32, 1.0f32, 0.01f32, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.distance_scaling = ds; y += CFG_ROW_H
+
+                let rt_opts: [str; 3] = [
+                    localize_or("particlerain.RenderType.OPAQUE", "Opaque"),
+                    localize_or("particlerain.RenderType.TRANSLUCENT", "Translucent"),
+                    localize_or("particlerain.RenderType.BLENDED", "Blended"),
+                ]
+                let lrt: str = localize_or("particlerain.renderType", "Render type")
+                let (rtu, hrt) = render_cycle_row(th, "pr.pe.rt", lrt, rt_opts, render_type_to_u32(s.edit_particle.render_type), render_type_to_u32(s.edit_default.render_type), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                s.edit_particle.render_type = render_type_from_u32(rtu)
+                if hrt { tip_title = lrt; tip_body = localize_or("particlerain.renderType.description", "Controls whether particles can be seen through and blended.") }
+                y += CFG_ROW_H
+
+                let (an, _) = render_bool_row(th, "pr.pe.an", localize_or("particlerain.animateSprites", "Animate sprites"), s.edit_particle.animate_sprites, s.edit_default.animate_sprites, marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.animate_sprites = an; y += CFG_ROW_H
+
+                let nsp: u64 = s.edit_particle.sprite_locations.len()
+                let (osp, _) = render_nav_row(th, "pr.pe.spr", localize_or("particlerain.spriteLocations", "Sprites"), "Edit (${nsp})", marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, false, mx, my, in_list)
+                if osp { pending_view = .Some(.ParticleSprites) }
+                y += CFG_ROW_H
+
+                let tt_opts: [str; 5] = [
+                    localize_or("particlerain.TintType.WATER", "Water"),
+                    localize_or("particlerain.TintType.FOG", "Fog"),
+                    localize_or("particlerain.TintType.MAP", "Map"),
+                    localize_or("particlerain.TintType.CUSTOM", "Custom"),
+                    localize_or("particlerain.TintType.NONE", "None"),
+                ]
+                let (ttu, _) = render_cycle_row(th, "pr.pe.tt", localize_or("particlerain.tintType", "Tint type"), tt_opts, tint_type_to_u32(s.edit_particle.tint_type), tint_type_to_u32(s.edit_default.tint_type), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                s.edit_particle.tint_type = tint_type_from_u32(ttu); y += CFG_ROW_H
+
+                if s.edit_particle.tint_type == .Custom {
+                    let cr: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H)
+                    if row_visible(y, CFG_ROW_H, list_r) {
+                        let hov: bool = in_list && point_in_rect(mx, my, cr)
+                        draw_row_bg(cr, hov, false)
+                        let cy: f32 = snap_i(y + 2.0f32)
+                        let rst_r: marrow.Rect = marrow.rect(snap_i(cr.x + cr.w - CFG_RESET_W - 2.0f32), cy, CFG_RESET_W, CFG_CTRL_H)
+                        let in_r: marrow.Rect = marrow.rect(snap_i(rst_r.x - 4.0f32 - 76.0f32), cy, 76.0f32, CFG_CTRL_H)
+                        let sw_r: marrow.Rect = marrow.rect(snap_i(in_r.x - 4.0f32 - 16.0f32), cy, 16.0f32, CFG_CTRL_H)
+                        draw_clipped_label(th, "pr.pe.ct.lbl", localize_or("particlerain.customTint", "Custom tint"), cr.x + 4.0f32, y, sw_r.x - cr.x - 8.0f32, CFG_ROW_H)
+                        draw_solid_rect(sw_r, (s.edit_particle.custom_tint << 8u32) | 0xFFu32)
+                        draw_outline_1px(sw_r, CFG_OUTLINE_RGBA)
+                        let res: marrow.InputResult = marrow.Ui.text_edit("pr.pe.ct.in", s.bufs.p_tint, "#RRGGBB", 10u32, in_r, 0u8)
+                        if res.changed {
+                            s.bufs.p_tint = res.value.clone()
+                            if parse_color_hex(s.bufs.p_tint) is .Some(rgb) {
+                                s.edit_particle.custom_tint = rgb
+                            }
+                        }
+                        if res.focused { focused = true }
+                        let ok_c: bool = parse_color_hex(s.bufs.p_tint).is_some()
+                        if !ok_c { draw_outline_1px(in_r, CFG_INVALID_RGBA) }
+                        if kit_vanilla.mc_button_sdk(th, "pr.pe.ct.rst", "R", s.edit_particle.custom_tint != s.edit_default.custom_tint || !ok_c, rst_r) {
+                            s.edit_particle.custom_tint = s.edit_default.custom_tint
+                            s.bufs.p_tint = format_color_hex(s.edit_default.custom_tint)
+                        }
+                    }
+                    y += CFG_ROW_H
+                }
+
+                if is_cust {
+                    let rot_opts: [str; 5] = [
+                        localize_or("particlerain.RotationType.COPY_CAMERA", "Copy camera"),
+                        localize_or("particlerain.RotationType.RELATIVE_VELOCITY", "Relative velocity"),
+                        localize_or("particlerain.RotationType.WORLD_VELOCITY", "World velocity"),
+                        localize_or("particlerain.RotationType.VERTICAL", "Vertical"),
+                        localize_or("particlerain.RotationType.HORIZONTAL", "Horizontal"),
+                    ]
+                    let (rou, _) = render_cycle_row(th, "pr.pe.rott", localize_or("particlerain.rotationType", "Rotation type"), rot_opts, rotation_type_to_u32(s.edit_particle.rotation_type), rotation_type_to_u32(s.edit_default.rotation_type), marrow.rect(list_r.x, y, list_r.w, CFG_ROW_H), list_r, true, mx, my, in_list)
+                    s.edit_particle.rotation_type = rotation_type_from_u32(rou)
+                }
+            }
+        },
+        .IgnoreBlocks => {
+            if render_whitelist_body(th, mut s.draft.compat.weather_ignore_blocks, mut s.add_text, sugs.view_of(), BLOCK_TAGS_WIKI_URL, in_world, list_r, start_y, mx, my, in_list) {
+                focused = true
+            }
+        },
+        .ParticleBiomes => {
+            if render_whitelist_body(th, mut s.edit_particle.biome_list, mut s.add_text, sugs.view_of(), BIOME_TAGS_WIKI_URL, in_world, list_r, start_y, mx, my, in_list) {
+                focused = true
+            }
+        },
+        .ParticleBlocks => {
+            if render_whitelist_body(th, mut s.edit_particle.block_list, mut s.add_text, sugs.view_of(), BLOCK_TAGS_WIKI_URL, in_world, list_r, start_y, mx, my, in_list) {
+                focused = true
+            }
+        },
+        .ParticleSprites => {
+            let y: f32 = start_y
+            if row_visible(y, CFG_ROW_H, list_r) {
+                let cy: f32 = snap_i(y + 2.0f32)
+                let add_w: f32 = 54.0f32
+                let in_r: marrow.Rect = marrow.rect(list_r.x + 2.0f32, cy, list_r.w - add_w - 8.0f32, CFG_CTRL_H)
+                let res: marrow.InputResult = marrow.Ui.text_edit("pr.sp.add_in", s.add_text, "ns:sprite_name", 128u32, in_r, 0u8)
+                if res.changed { s.add_text = res.value.clone() }
+                if res.focused { focused = true }
+                let trimmed: str = s.add_text.trim()
+                let valid: bool = normalize_identifier(trimmed).is_some()
+                if trimmed.len() > 0u64 && !valid { draw_outline_1px(in_r, CFG_INVALID_RGBA) }
+                let btn_r: marrow.Rect = marrow.rect(list_r.x + list_r.w - add_w - 2.0f32, cy, add_w, CFG_CTRL_H)
+                if kit_vanilla.mc_button_sdk(th, "pr.sp.add_btn", "Add", valid && s.edit_particle.sprite_locations.len() < MAX_LIST_ENTRIES, btn_r) {
+                    s.edit_particle.sprite_locations.push(trimmed.clone())
+                    s.sprites_modified = true
+                    s.add_text = ""
+                }
+            }
+            y += CFG_ROW_H
+            let rem_idx: Option<u64> = .None
+            let i: u64 = 0u64
+            while i < s.edit_particle.sprite_locations.len() {
+                let rr: marrow.Rect = marrow.rect(list_r.x, y, list_r.w, CFG_LIST_ROW_H)
+                if row_visible(y, CFG_LIST_ROW_H, list_r) {
+                    let hov: bool = in_list && point_in_rect(mx, my, rr)
+                    draw_row_bg(rr, hov, (i & 1u64) == 1u64)
+                    let rm_r: marrow.Rect = marrow.rect(snap_i(rr.x + rr.w - 18.0f32), snap_i(y + 1.0f32), 16.0f32, CFG_CTRL_H)
+                    draw_clipped_label(th, "pr.sp.e.${i}", s.edit_particle.sprite_locations[i], rr.x + 4.0f32, y, rm_r.x - rr.x - 8.0f32, CFG_LIST_ROW_H)
+                    if kit_vanilla.mc_button_sdk(th, "pr.sp.rm.${i}", "x", s.edit_particle.sprite_locations.len() > 1u64, rm_r) {
+                        rem_idx = .Some(i)
+                    }
+                }
+                y += CFG_LIST_ROW_H
+                i += 1u64
+            }
+            if rem_idx is .Some(ri) {
+                remove_str_at(mut s.edit_particle.sprite_locations, ri)
+                s.sprites_modified = true
+            }
+        },
+    }
+
+    marrow.Ui.pop_clip()
+    s.any_input_focused = focused
+
+    // Footer buttons
+    let fy: f32 = snap_i(panel_y + panel_h - CFG_FOOTER_H + 5.0f32)
+    let fh: f32 = 18.0f32
+    let action: ConfigScreenAction = .None
+    let done_lbl: str = localize_or("gui.done", "Done")
+    let cancel_lbl: str = localize_or("gui.cancel", "Cancel")
+    let reset_lbl: str = localize_or("controls.reset", "Reset")
+
+    if s.view == .Main {
+        let gap: f32 = 6.0f32
+        let bw: f32 = snap_i((panel_w - CFG_PAD * 2.0f32 - gap * 2.0f32) / 3.0f32)
+        let r_rst: marrow.Rect = marrow.rect(panel_x + CFG_PAD, fy, bw, fh)
+        let r_can: marrow.Rect = marrow.rect(panel_x + CFG_PAD + bw + gap, fy, bw, fh)
+        let r_don: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - bw, fy, bw, fh)
+        if kit_vanilla.mc_button_sdk(th, "pr.cfg.reset", reset_lbl, true, r_rst) {
+            if s.active_tab == TAB_PARTICLES {
+                s.draft_particles = clone_particle_list(s.pack_particles.view_of())
+                s.sprites_modified = true
+            } else if s.active_tab == TAB_PERF {
+                s.draft.perf = def_cfg.perf
+            } else if s.active_tab == TAB_SOUND {
+                s.draft.sound = def_cfg.sound
+            } else if s.active_tab == TAB_WIND {
+                s.draft.wind = def_cfg.wind
+            } else {
+                s.draft.compat = clone_config(def_cfg).compat
+            }
+            s.bufs.sync_config(s.draft)
+        }
+        if kit_vanilla.mc_button_sdk(th, "pr.cfg.cancel", cancel_lbl, true, r_can) {
+            action = .CancelAndClose
+        }
+        if kit_vanilla.mc_button_sdk(th, "pr.cfg.done", done_lbl, true, r_don) {
+            action = .SaveAndClose
+        }
+    } else {
+        let gap: f32 = 8.0f32
+        let bw: f32 = snap_i((panel_w - CFG_PAD * 2.0f32 - gap) * 0.5f32)
+        let r_rst: marrow.Rect = marrow.rect(panel_x + CFG_PAD, fy, bw, fh)
+        let r_don: marrow.Rect = marrow.rect(panel_x + panel_w - CFG_PAD - bw, fy, bw, fh)
+        if kit_vanilla.mc_button_sdk(th, "pr.sub.reset", reset_lbl, true, r_rst) {
+            match s.view {
+                .ParticleEdit => {
+                    let keep_id: str = s.edit_particle.id.clone()
+                    s.edit_particle = clone_particle_data(s.edit_default)
+                    if s.edit_is_default { s.edit_particle.id = move keep_id }
+                    s.bufs.sync_particle(s.edit_particle)
+                    s.sprites_modified = true
+                },
+                .IgnoreBlocks => {
+                    s.draft.compat.weather_ignore_blocks = clone_whitelist(def_cfg.compat.weather_ignore_blocks)
+                },
+                .ParticleBiomes => {
+                    s.edit_particle.biome_list = clone_whitelist(s.edit_default.biome_list)
+                },
+                .ParticleBlocks => {
+                    s.edit_particle.block_list = clone_whitelist(s.edit_default.block_list)
+                },
+                .ParticleSprites => {
+                    s.edit_particle.sprite_locations = clone_particle_data(s.edit_default).sprite_locations
+                    s.sprites_modified = true
+                },
+                .Main => {},
+            }
+        }
+        if kit_vanilla.mc_button_sdk(th, "pr.sub.done", done_lbl, true, r_don) {
+            match s.view {
+                .ParticleEdit => {
+                    s.commit_edit_particle()
+                    pending_view = .Some(.Main)
+                },
+                .IgnoreBlocks => { pending_view = .Some(.Main) },
+                .ParticleBiomes => { pending_view = .Some(.ParticleEdit) },
+                .ParticleBlocks => { pending_view = .Some(.ParticleEdit) },
+                .ParticleSprites => { pending_view = .Some(.ParticleEdit) },
+                .Main => {},
+            }
+        }
+    }
+
+    if pending_view is .Some(nv) {
+        switch_view(mut s, nv)
+    } else if tip_title.len() > 0u64 && tip_body.len() > 0u64 && !focused {
+        let lines: Vec<str> = tip_body.lines()
+        kit_vanilla.mc_tooltip_themed_sdk(th, "pr.cfg.tooltip", tip_title, lines.view_of())
+    }
+
+    marrow.Ui.pop_layer()
+    action
+}
