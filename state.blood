@@ -154,7 +154,7 @@ pub fn LiveState.new() -> LiveState {
         last_particle_status: .All
         last_weather_radius: DEFAULT_WEATHER_RADIUS
         high_contrast: false
-        light_env: LightEnv { dim: 0i32, sky_factor: 1.0f32 }
+        light_env: LightEnv.basic(0i32, 1.0f32)
         cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64
         last_cloud_height: 192i32
         debug_entries_registered: false

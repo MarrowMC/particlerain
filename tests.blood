@@ -329,7 +329,7 @@ priv fn budget_spawn_and_pack(
         0.8f32, 0u8, 15u8, 0u16, wind, env, mut rng,
     )
     pool.slots[0u64].alpha = 0.8f32
-    pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv { dim: 0i32, sky_factor: 1.0f32 }, 32.0f32)
+    pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv.basic(0i32, 1.0f32), 32.0f32)
 }
 
 test "hot_path_zero_heap_allocs_spawn_and_vfx_pack" {
@@ -401,7 +401,7 @@ test "weather_suppress_mask_tint_rule_and_block_state_flag" {
     assert pool.tracked_count == 1u64 && pool.water_drop_count == 1u64 && pool.count == 2u64
     let cam: marrow.CameraPose = marrow.camera_pose_empty()
     cam.y = 80.0f64
-    let quads: u64 = pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv { dim: 0i32, sky_factor: 1.0f32 }, 64.0f32)
+    let quads: u64 = pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv.basic(0i32, 1.0f32), 64.0f32)
     assert quads == 1u64
     assert pool.world_item_count == 1u64
     assert pool.world_items[0u64].item_hash == kh.blk_dead_bush
@@ -413,4 +413,180 @@ test "weather_suppress_mask_tint_rule_and_block_state_flag" {
     assert particle_status_from_i32(2i32) == .Minimal
     assert particle_status_from_i32(1i32) == .Decreased
     assert precip_from_sdk(marrow.PRECIP_SNOW) == .Snow
+}
+
+test "issue_3_dawn_fog_brightness_cave_darkness_and_sleep_retint" {
+    let dawn_sf: f32 = compute_sky_factor(0i32, 0i64, 0.0f32, 0.0f32)
+    let night_sf: f32 = compute_sky_factor(0i32, 18000i64, 0.0f32, 0.0f32)
+    let (br, bg, bb) = compute_tint_rgb(.Fog, 0u32, 0u32, 0u32, 0.0f32, 0.0f32, false, false, 1.0f32)
+
+    // Live dawn AtmosphereInfo.fog_color is used without double-darkening by sky_factor.
+    let atmo_dawn: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    atmo_dawn.fog_type = marrow.FOG_TYPE_ATMOSPHERIC
+    atmo_dawn.fog_color = [0.80f32, 0.82f32, 0.92f32, 1.0f32]
+    let env_dawn: LightEnv = LightEnv { dim: 0i32, sky_factor: dawn_sf, fog: FogEnv.from_atmo(atmo_dawn) }
+    let (dr, dg, db) = compute_fog_particle_rgb(env_dawn, br, bg, bb, 0u8, 15u8)
+    assert approx_eq(dr, 0.80f32, 0.001f32) && approx_eq(dg, 0.82f32, 0.001f32) && approx_eq(db, 0.92f32, 0.001f32)
+
+    // Partially shaded (sky_light = 12) stays pale mist instead of collapsing to charcoal (~0.23).
+    let (sr, sg, sb) = compute_fog_particle_rgb(env_dawn, br, bg, bb, 0u8, 12u8)
+    assert sr > 0.55f32 && sg > 0.55f32 && sb > 0.60f32
+
+    // Deep cave (sky_light = 0, block_light = 0) stays dark and never glows underground.
+    let (cr, cg, cb) = compute_fog_particle_rgb(env_dawn, br, bg, bb, 0u8, 0u8)
+    assert cr < 0.10f32 && cg < 0.10f32 && cb < 0.10f32
+
+    // Nighttime live fog_color stays dim.
+    let atmo_night: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    atmo_night.fog_type = marrow.FOG_TYPE_ATMOSPHERIC
+    atmo_night.fog_color = [0.05f32, 0.06f32, 0.10f32, 1.0f32]
+    let env_night: LightEnv = LightEnv { dim: 0i32, sky_factor: night_sf, fog: FogEnv.from_atmo(atmo_night) }
+    let (nr, ng, nb) = compute_fog_particle_rgb(env_night, br, bg, bb, 0u8, 15u8)
+    assert nr <= 0.06f32 && ng <= 0.07f32 && nb <= 0.11f32
+
+    // Fallback (unset AtmosphereInfo): dawn is lifted above old 0.41 charcoal; midnight stays dim; cave stays dark.
+    let (fdr, fdg, fdb) = compute_fog_particle_rgb(LightEnv.basic(0i32, dawn_sf), br, bg, bb, 0u8, 15u8)
+    assert fdr > 0.50f32 && fdg > 0.58f32 && fdb > 0.68f32
+    let (fnr, _, _) = compute_fog_particle_rgb(LightEnv.basic(0i32, night_sf), br, bg, bb, 0u8, 15u8)
+    assert fnr < 0.20f32
+    let (fcr, _, _) = compute_fog_particle_rgb(LightEnv.basic(0i32, dawn_sf), br, bg, bb, 0u8, 0u8)
+    assert fcr < 0.08f32
+
+    // Instant rain 1.0 -> 0.0 sleep jump immediately re-tints already-alive .Fog particles.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let pool: ParticlePool = ParticlePool.new()
+    let cfg: ConfigData = ConfigData.defaults()
+    let defs: Vec<ParticleData> = default_pack_particles()
+    let fog_i: u64 = find_particle_idx(defs.view_of(), "fog") ?? 0u64
+    let kh: KnownHashes = KnownHashes.new()
+    let bc: BlockStateCache = BlockStateCache.new()
+    let biomes: BiomeCache = BiomeCache.new()
+    let rng: JavaRandom = JavaRandom.from_seed(99u64)
+    let (rr, rg, rb) = compute_tint_rgb(.Fog, 0u32, 0u32, 0u32, 0.0f32, 1.0f32, false, false, 1.0f32)
+    let tenv: TickEnv = TickEnv {
+        dim: 0i32, game_time: 100i64, min_y: -64i32, max_y: 319i32,
+        rain: 1.0f32, thunder: 0.0f32, is_thundering: false,
+        cam_x: 0.0f64, cam_y: 65.0f64, cam_z: 0.0f64,
+        cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64,
+        fov_deg: 70.0f32, cloud_height: 192i32, shaders_active: false,
+        weather_radius: 10i32, particle_status: .All, can_have_weather: true,
+    }
+    assert pool.spawn(100i32, fog_i.to_u16(), defs[fog_i], .Custom, .Up, 0.0f64, 66.0f64, 5.0f64, rr, rg, rb, 1.0f32, 0u8, 15u8, 0u16, cfg.wind, tenv, mut rng)
+    pool.slots[0u64].tint_type = .Fog
+    assert approx_eq(pool.slots[0u64].r, rr, 0.0001f32)
+    tenv.rain = 0.0f32
+    tenv.game_time = 101i64
+    provide { marrow.SimHost(sim) } {
+        pool.tick_live(cfg, defs.view_of(), kh, tenv, mut bc, mut biomes, mut rng)
+    }
+    assert pool.count == 1u64
+    assert approx_eq(pool.slots[0u64].r, br, 0.0001f32) && pool.slots[0u64].r > rr
+}
+
+test "issue_3_scene_and_submerged_fog_attenuation_and_degenerate_safety" {
+    // Degenerate / zero / NaN AtmosphereInfo never produces NaN or culls at distance 0..100.
+    let empty_f: FogEnv = FogEnv.from_atmo(marrow.atmosphere_info_empty())
+    assert !empty_f.has_color && !empty_f.has_air_tint()
+    assert compute_scene_fog_factor(empty_f, 0.0f32, 0.0f32, 50.0f32) == 0.0f32
+
+    let bad: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    bad.fog_color = [0.2f32, 0.4f32, 0.8f32, 1.0f32]
+    bad.env_fog_start = 20.0f32
+    bad.env_fog_end = 10.0f32
+    bad.rd_fog_start = 0.0f32
+    bad.rd_fog_end = 0.0f32
+    let bad_f: FogEnv = FogEnv.from_atmo(bad)
+    assert compute_scene_fog_factor(bad_f, 0.0f32, 0.0f32, 50.0f32) == 0.0f32
+
+    let nan_v: f32 = 0.0f32 / 0.0f32
+    let nan_a: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    nan_a.fog_color = [nan_v, 0.5f32, 0.5f32, 1.0f32]
+    nan_a.env_fog_start = nan_v
+    nan_a.env_fog_end = 10.0f32
+    let nan_f: FogEnv = FogEnv.from_atmo(nan_a)
+    assert !nan_f.has_color && compute_scene_fog_factor(nan_f, 1.0f32, 2.0f32, 3.0f32) == 0.0f32
+    assert linear_fog_factor(nan_v, 0.0f32, 10.0f32) == 0.0f32
+
+    // Underwater fog (negative env_fog_start = -8, env_fog_end = 32): spherical fade + cull past end.
+    let water: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    water.fog_type = marrow.FOG_TYPE_WATER
+    water.fog_color = [0.02f32, 0.08f32, 0.30f32, 1.0f32]
+    water.env_fog_start = -8.0f32
+    water.env_fog_end = 32.0f32
+    let wf: FogEnv = FogEnv.from_atmo(water)
+    assert wf.has_color && !wf.has_air_tint()
+    assert approx_eq(compute_scene_fog_factor(wf, 0.0f32, 0.0f32, 12.0f32), 0.5f32, 0.001f32)
+    assert approx_eq(compute_scene_fog_factor(wf, 0.0f32, 0.0f32, 32.0f32), 1.0f32, 0.001f32)
+
+    // Lava & powder snow & blindness (black fog_color with a = 1) attenuate to 1.0 past env_fog_end.
+    let lava: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    lava.fog_type = marrow.FOG_TYPE_LAVA
+    lava.fog_color = [0.6f32, 0.1f32, 0.0f32, 1.0f32]
+    lava.env_fog_start = 0.25f32
+    lava.env_fog_end = 1.0f32
+    let lf: FogEnv = FogEnv.from_atmo(lava)
+    assert !lf.has_air_tint() && approx_eq(compute_scene_fog_factor(lf, 0.0f32, 0.0f32, 2.0f32), 1.0f32, 0.001f32)
+
+    let snow: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    snow.fog_type = marrow.FOG_TYPE_POWDER_SNOW
+    snow.fog_color = [0.62f32, 0.73f32, 0.75f32, 1.0f32]
+    snow.env_fog_start = 0.0f32
+    snow.env_fog_end = 2.0f32
+    let sf: FogEnv = FogEnv.from_atmo(snow)
+    assert !sf.has_air_tint() && approx_eq(compute_scene_fog_factor(sf, 0.0f32, 0.0f32, 1.0f32), 0.5f32, 0.001f32)
+
+    let blind: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    blind.fog_type = marrow.FOG_TYPE_ATMOSPHERIC
+    blind.fog_color = [0.0f32, 0.0f32, 0.0f32, 1.0f32]
+    blind.env_fog_start = 1.25f32
+    blind.env_fog_end = 5.0f32
+    let bf: FogEnv = FogEnv.from_atmo(blind)
+    assert bf.has_color && !bf.has_air_tint() && approx_eq(compute_scene_fog_factor(bf, 0.0f32, 0.0f32, 6.0f32), 1.0f32, 0.001f32)
+
+    // Cylindrical render-distance fog uses max(length(xz), abs(y)).
+    let rd: marrow.AtmosphereInfo = marrow.atmosphere_info_empty()
+    rd.fog_type = marrow.FOG_TYPE_ATMOSPHERIC
+    rd.fog_color = [0.75f32, 0.85f32, 1.0f32, 1.0f32]
+    rd.rd_fog_start = 40.0f32
+    rd.rd_fog_end = 80.0f32
+    let rdf: FogEnv = FogEnv.from_atmo(rd)
+    assert approx_eq(compute_scene_fog_factor(rdf, 60.0f32, 10.0f32, 0.0f32), 0.5f32, 0.001f32)
+    assert approx_eq(compute_scene_fog_factor(rdf, 10.0f32, -60.0f32, 0.0f32), 0.5f32, 0.001f32)
+    assert approx_eq(compute_scene_fog_factor(rdf, 30.0f32, 30.0f32, 0.0f32), 0.0f32, 0.001f32)
+
+    // build_vfx_batch fades mid-range underwater quad and culls quad beyond env_fog_end.
+    let pool: ParticlePool = ParticlePool.new()
+    let atlas: SpriteAtlas = SpriteAtlas.empty()
+    let kh: KnownHashes = KnownHashes.new()
+    let cfg: ConfigData = ConfigData.defaults()
+    let data: ParticleData = default_pack_particles()[0u64]
+    let tenv: TickEnv = TickEnv {
+        dim: 0i32, game_time: 10i64, min_y: -64i32, max_y: 319i32,
+        rain: 0.0f32, thunder: 0.0f32, is_thundering: false,
+        cam_x: 0.0f64, cam_y: 60.0f64, cam_z: 0.0f64,
+        cam_vx: 0.0f64, cam_vy: 0.0f64, cam_vz: 0.0f64,
+        fov_deg: 70.0f32, cloud_height: 192i32, shaders_active: false,
+        weather_radius: 10i32, particle_status: .All, can_have_weather: true,
+    }
+    let rng: JavaRandom = JavaRandom.from_seed(11u64)
+    assert pool.spawn(100i32, 0u16, data, .Custom, .Up, 0.0f64, 60.0f64, 12.0f64, 0.8f32, 0.85f32, 0.95f32, 1.0f32, 0u8, 15u8, 0u16, cfg.wind, tenv, mut rng)
+    assert pool.spawn(100i32, 0u16, data, .Custom, .Up, 0.0f64, 60.0f64, 60.0f64, 0.8f32, 0.85f32, 0.95f32, 1.0f32, 0u8, 15u8, 0u16, cfg.wind, tenv, mut rng)
+    pool.slots[0u64].alpha = 1.0f32
+    pool.slots[0u64].tint_type = .Fog
+    pool.slots[1u64].alpha = 1.0f32
+    pool.slots[1u64].tint_type = .Fog
+    let cam: marrow.CameraPose = marrow.camera_pose_empty()
+    cam.y = 60.0f64
+
+    // Without fog: both quads emitted.
+    assert pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv.basic(0i32, 1.0f32), 100.0f32) == 2u64
+    // With underwater fog (end = 32): 60 m quad culled, 12 m quad emitted at ~0.5 alpha and tinted toward blue.
+    let q_uw: u64 = pool.build_vfx_batch(atlas, kh, cam, 0.0f64, 0.0f64, 0.0f64, LightEnv { dim: 0i32, sky_factor: 1.0f32, fog: wf }, 100.0f32)
+    assert q_uw == 1u64
+    let vr: u8 = pool.verts[20u64]
+    let vb: u8 = pool.verts[22u64]
+    let va: u8 = pool.verts[23u64]
+    assert va >= 120u8 && va <= 135u8
+    assert vb > vr
 }
