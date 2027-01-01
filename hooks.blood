@@ -640,6 +640,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Ui, marrow.Gpu, marrow.World
     sl[0u64].light_env = LightEnv {
         dim: dim
         sky_factor: compute_sky_factor(dim, wi.day_time, env.rain, env.thunder)
+        fog: FogEnv.from_atmo(atmo)
     }
 
     // Keep vanilla weather suppression, water-particle tint rules, and splash intercept synced.
@@ -683,6 +684,7 @@ priv fn render_live_vfx(mut st: LiveState, cam: marrow.CameraPose) needs { marro
     let vy: f64 = st.cam_vy
     let vz: f64 = st.cam_vz
     let lenv: LightEnv = st.light_env
+    lenv.fog = FogEnv.from_atmo(marrow.Gpu.atmosphere_info())
     let tid: u32 = st.atlas_tex_id
     let quads: u64 = st.pool.build_vfx_batch(st.atlas, kh, cam, vx, vy, vz, lenv, eff_d)
     let _sent: u64 = st.pool.submit_vfx_batches(tid, quads)

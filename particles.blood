@@ -36,13 +36,105 @@ pub enum ParticleKind {
     WaterDrop
 }
 
-/// Cached per-tick lighting environment for vertex-lit `Gpu.vfx_draw` quads.
+/// Cached per-frame vanilla scene-fog snapshot derived from `marrow.Gpu.atmosphere_info()`.
+@derive(Copy, Eq)
+pub struct FogEnv {
+    /// `true` when `fog_color` is a finite snapshot with `a > 0.001`.
+    pub has_color: bool
+    /// Camera fog medium (`marrow.FOG_TYPE_*`).
+    pub fog_type: u8
+    /// Vanilla fog color red (`0.0..=1.0`, sRGB).
+    pub r: f32
+    /// Vanilla fog color green (`0.0..=1.0`, sRGB).
+    pub g: f32
+    /// Vanilla fog color blue (`0.0..=1.0`, sRGB).
+    pub b: f32
+    /// Vanilla fog color alpha (`0.0..=1.0`).
+    pub a: f32
+    /// Environmental (spherical) fog start distance in blocks (may be negative, e.g. underwater).
+    pub env_start: f32
+    /// Environmental (spherical) fog end distance in blocks (`<= env_start` or `<= 0` disables).
+    pub env_end: f32
+    /// Render-distance (cylindrical) fog start distance in blocks.
+    pub rd_start: f32
+    /// Render-distance (cylindrical) fog end distance in blocks (`<= rd_start` or `<= 0` disables).
+    pub rd_end: f32
+}
+
+/// Returns an inactive `FogEnv` (no scene-fog attenuation or live fog-color tint).
+@budget(max_heap_allocs: 0)
+pub fn FogEnv.none() -> FogEnv {
+    FogEnv {
+        has_color: false
+        fog_type: marrow.FOG_TYPE_NONE
+        r: 0.0f32
+        g: 0.0f32
+        b: 0.0f32
+        a: 0.0f32
+        env_start: 0.0f32
+        env_end: 0.0f32
+        rd_start: 0.0f32
+        rd_end: 0.0f32
+    }
+}
+
+/// Builds a sanitized `FogEnv` from `marrow.Gpu.atmosphere_info()`.
+@budget(max_heap_allocs: 0)
+pub fn FogEnv.from_atmo(atmo: marrow.AtmosphereInfo) -> FogEnv {
+    let cr: f32 = atmo.fog_color[0u64]
+    let cg: f32 = atmo.fog_color[1u64]
+    let cb: f32 = atmo.fog_color[2u64]
+    let ca: f32 = atmo.fog_color[3u64]
+    let col_ok: bool = std.f32.is_finite(cr) && std.f32.is_finite(cg)
+        && std.f32.is_finite(cb) && std.f32.is_finite(ca)
+    let r: f32 = if col_ok { math.clamp_f32(cr, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let g: f32 = if col_ok { math.clamp_f32(cg, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let b: f32 = if col_ok { math.clamp_f32(cb, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let a: f32 = if col_ok { math.clamp_f32(ca, 0.0f32, 1.0f32) } else { 0.0f32 }
+    let env_ok: bool = std.f32.is_finite(atmo.env_fog_start) && std.f32.is_finite(atmo.env_fog_end)
+        && atmo.env_fog_end > atmo.env_fog_start && atmo.env_fog_end > 0.0f32
+    let rd_ok: bool = std.f32.is_finite(atmo.rd_fog_start) && std.f32.is_finite(atmo.rd_fog_end)
+        && atmo.rd_fog_end > atmo.rd_fog_start && atmo.rd_fog_end > 0.0f32
+    FogEnv {
+        has_color: col_ok && a > 0.001f32
+        fog_type: atmo.fog_type
+        r: r
+        g: g
+        b: b
+        a: a
+        env_start: if env_ok { atmo.env_fog_start } else { 0.0f32 }
+        env_end: if env_ok { atmo.env_fog_end } else { 0.0f32 }
+        rd_start: if rd_ok { atmo.rd_fog_start } else { 0.0f32 }
+        rd_end: if rd_ok { atmo.rd_fog_end } else { 0.0f32 }
+    }
+}
+
+/// Returns `true` when `f` carries a non-black atmospheric (non-submerged) fog color suitable
+/// for tinting `.Fog` mist particles directly without double-applying time-of-day darkening.
+@budget(max_heap_allocs: 0)
+pub fn FogEnv.has_air_tint(f: FogEnv) -> bool {
+    f.has_color
+        && f.fog_type != marrow.FOG_TYPE_WATER
+        && f.fog_type != marrow.FOG_TYPE_LAVA
+        && f.fog_type != marrow.FOG_TYPE_POWDER_SNOW
+        && (f.r > 0.001f32 || f.g > 0.001f32 || f.b > 0.001f32)
+}
+
+/// Cached per-tick lighting and per-frame scene-fog environment for `Gpu.vfx_draw` quads.
 @derive(Copy, Eq)
 pub struct LightEnv {
     /// Active dimension ID (`0` Overworld, `-1` Nether, `1` End).
     pub dim: i32
     /// Sky-light brightness factor in `[0.0, 1.0]` (from `day_time` and `rain`/`thunder`).
     pub sky_factor: f32
+    /// Active vanilla scene-fog snapshot (use `FogEnv.none()` when unset).
+    pub fog: FogEnv
+}
+
+/// Constructs a `LightEnv` with scene fog disabled (for defaults and unit tests).
+@budget(max_heap_allocs: 0)
+pub fn LightEnv.basic(dim: i32, sky_factor: f32) -> LightEnv {
+    LightEnv { dim: dim, sky_factor: sky_factor, fog: FogEnv.none() }
 }
 
 /// Per-tick world/camera snapshot passed into `ParticlePool.tick_live` and `spawner`.
@@ -988,7 +1080,7 @@ pub fn ParticlePool.tick_live(
                     p.sprite_slot = defs[p.def_idx.to_u64()].sprite_slots[si]
                 }
             }
-            if p.tint_type == .Fog && env.rain > 0.0f32 && env.rain < 1.0f32 {
+            if p.tint_type == .Fog {
                 let (fr, fg, fb): (f32, f32, f32) = compute_tint_rgb(
                     .Fog, 0u32, 0u32, 0u32, 0.0f32, env.rain, false, false, 1.0f32,
                 )
@@ -1121,6 +1213,111 @@ pub fn compute_world_light_rgb(env: LightEnv, block_light: u8, sky_light: u8) ->
     )
 }
 
+/// Evaluates the lit RGB color `(r, g, b)` for a `.Fog`-tinted particle.
+///
+/// When `env.fog.has_air_tint()` is `true`, vanilla's live `fog_color` is already lit for
+/// time of day, sunrise/sunset, biome, and weather, so it is modulated only by local sky
+/// visibility (never multiplied by `env.sky_factor` a second time). Otherwise falls back to
+/// `(base_r, base_g, base_b)` with a gentle dawn-lifted sky factor while keeping `sky_light == 0`
+/// caves dark and midnight dim.
+@budget(max_heap_allocs: 0)
+pub fn compute_fog_particle_rgb(
+    env: LightEnv,
+    base_r: f32,
+    base_g: f32,
+    base_b: f32,
+    block_light: u8,
+    sky_light: u8,
+) -> (f32, f32, f32) {
+    let bf: f32 = math.clamp_f32(block_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let sf: f32 = math.clamp_f32(sky_light.to_f32() / 15.0f32, 0.0f32, 1.0f32)
+    let ambient: f32 = if env.dim == -1i32 { 0.18f32 } else if env.dim == 1i32 { 0.25f32 } else { 0.08f32 }
+    let bc: f32 = bf / (4.0f32 - 3.0f32 * bf)
+    let sky_vis: f32 = sf * (0.45f32 + 0.55f32 * sf)
+    let br: f32 = base_r * bc
+    let bg: f32 = base_g * bc * 0.92f32
+    let bb: f32 = base_b * bc * 0.78f32
+    if env.fog.has_air_tint() {
+        let sm: f32 = ambient + (1.0f32 - ambient) * sky_vis
+        let sr: f32 = env.fog.r * sm
+        let sg: f32 = env.fog.g * sm
+        let sb: f32 = env.fog.b * sm
+        return (
+            math.clamp_f32(if br > sr { br } else { sr }, 0.0f32, 1.0f32),
+            math.clamp_f32(if bg > sg { bg } else { sg }, 0.0f32, 1.0f32),
+            math.clamp_f32(if bb > sb { bb } else { sb }, 0.0f32, 1.0f32),
+        )
+    }
+    let dawn_t: f32 = math.clamp_f32((env.sky_factor - 0.25f32) / 0.35f32, 0.0f32, 1.0f32)
+    let fog_sky: f32 = math.clamp_f32(
+        env.sky_factor + (1.0f32 - env.sky_factor) * 0.45f32 * dawn_t,
+        0.18f32, 1.0f32,
+    )
+    let sc: f32 = sky_vis * fog_sky
+    let sr: f32 = base_r * (ambient + (1.0f32 - ambient) * sc)
+    let sg: f32 = base_g * (ambient + (1.0f32 - ambient) * sc)
+    let sb: f32 = base_b * (ambient + (1.0f32 - ambient) * sc)
+    (
+        math.clamp_f32(if br > sr { br } else { sr }, 0.0f32, 1.0f32),
+        math.clamp_f32(if bg > sg { bg } else { sg }, 0.0f32, 1.0f32),
+        math.clamp_f32(if bb > sb { bb } else { sb }, 0.0f32, 1.0f32),
+    )
+}
+
+/// Vanilla `26.4.1` `fog.glsl` `linear_fog_value`, returning `0.0` when unset or degenerate.
+@budget(max_heap_allocs: 0)
+pub fn linear_fog_factor(dist: f32, start: f32, end: f32) -> f32 {
+    if !std.f32.is_finite(dist) || !std.f32.is_finite(start) || !std.f32.is_finite(end) {
+        return 0.0f32
+    }
+    if end <= start || end <= 0.0f32 {
+        return 0.0f32
+    }
+    if dist <= start {
+        return 0.0f32
+    }
+    if dist >= end {
+        return 1.0f32
+    }
+    math.clamp_f32((dist - start) / (end - start), 0.0f32, 1.0f32)
+}
+
+/// Evaluates vanilla `26.4.1` `total_fog_value * fogColor.a` (max of spherical environmental
+/// fog and cylindrical render-distance fog) for camera-relative offset `(cx, cy, cz)`.
+@budget(max_heap_allocs: 0)
+pub fn compute_scene_fog_factor(fog: FogEnv, cx: f32, cy: f32, cz: f32) -> f32 {
+    if !fog.has_color || fog.a <= 0.001f32 {
+        return 0.0f32
+    }
+    let has_env: bool = fog.env_end > fog.env_start && fog.env_end > 0.0f32
+    let has_rd: bool = fog.rd_end > fog.rd_start && fog.rd_end > 0.0f32
+    if !has_env && !has_rd {
+        return 0.0f32
+    }
+    let dx: f64 = cx.to_f64()
+    let dy: f64 = cy.to_f64()
+    let dz: f64 = cz.to_f64()
+    let xz2: f64 = dx * dx + dz * dz
+    let d2: f64 = xz2 + dy * dy
+    if !std.f64.is_finite(d2) {
+        return 0.0f32
+    }
+    let ef: f32 = if has_env {
+        linear_fog_factor(std.f64.sqrt(d2).to_f32(), fog.env_start, fog.env_end)
+    } else {
+        0.0f32
+    }
+    let rf: f32 = if has_rd {
+        let dist_xz: f32 = std.f64.sqrt(xz2).to_f32()
+        let dist_y: f32 = if cy < 0.0f32 { -cy } else { cy }
+        let cyl: f32 = if dist_xz > dist_y { dist_xz } else { dist_y }
+        linear_fog_factor(cyl, fog.rd_start, fog.rd_end)
+    } else {
+        0.0f32
+    }
+    let raw: f32 = if ef > rf { ef } else { rf }
+    math.clamp_f32(raw * fog.a, 0.0f32, 1.0f32)
+}
 /// Computes Minecraft camera `(right, up)` unit vectors from `(yaw_deg, pitch_deg)`.
 @budget(max_heap_allocs: 0)
 pub fn camera_billboard_basis(yaw_deg: f32, pitch_deg: f32) -> (math.V3, math.V3) {
@@ -1355,8 +1552,6 @@ pub fn ParticlePool.build_vfx_batch(
         let cz: f32 = (wz - cam.z).to_f32()
         let s: f32 = p.o_quad_size + (p.quad_size - p.o_quad_size) * pt_f32
         let roll: f32 = p.o_roll + (p.roll - p.o_roll) * pt_f32
-        let (lr, lg, lb): (f32, f32, f32) = compute_world_light_rgb(light_env, p.block_light, p.sky_light)
-
         if p.kind == .BlockModel {
             let byaw: f32 = std.f64.atan2(-p.xd, p.zd).to_f32()
             if p.block_hash != 0u64 && pool.world_item_count < MAX_WORLD_ITEM_SHRUBS {
@@ -1382,11 +1577,32 @@ pub fn ParticlePool.build_vfx_batch(
         if out_q >= MAX_RENDER_QUADS {
             break
         }
+        let fog_f: f32 = compute_scene_fog_factor(light_env.fog, cx, cy, cz)
+        let out_a: f32 = p.alpha * (1.0f32 - fog_f)
+        if out_a <= 0.003f32 {
+            vi += 1u64
+            continue
+        }
+        let (pr, pg, pb): (f32, f32, f32) = if p.tint_type == .Fog {
+            compute_fog_particle_rgb(light_env, p.r, p.g, p.b, p.block_light, p.sky_light)
+        } else {
+            let (lr, lg, lb): (f32, f32, f32) = compute_world_light_rgb(light_env, p.block_light, p.sky_light)
+            (p.r * lr, p.g * lg, p.b * lb)
+        }
+        let (fr, fg, fb): (f32, f32, f32) = if fog_f > 0.0f32 && light_env.fog.has_color {
+            (
+                pr + (light_env.fog.r - pr) * fog_f,
+                pg + (light_env.fog.g - pg) * fog_f,
+                pb + (light_env.fog.b - pb) * fog_f,
+            )
+        } else {
+            (pr, pg, pb)
+        }
         let uv: SpriteUv = atlas.uv_of(p.sprite_slot)
-        let cr: u8 = to_u8_unorm(p.r * lr)
-        let cg: u8 = to_u8_unorm(p.g * lg)
-        let cb: u8 = to_u8_unorm(p.b * lb)
-        let ca: u8 = to_u8_unorm(p.alpha)
+        let cr: u8 = to_u8_unorm(fr)
+        let cg: u8 = to_u8_unorm(fg)
+        let cb: u8 = to_u8_unorm(fb)
+        let ca: u8 = to_u8_unorm(out_a)
         let off: math.V3 = math.v3(cx, cy, cz)
         let draw_y: f32 = cy
         let (br, bu): (math.V3, math.V3) = if p.kind == .Streak {
